@@ -24,6 +24,63 @@ const asBool = (value) => (value === true || value === 1 || value === '1' ? 1 : 
 
 const requireAdmin = [authMiddleware, authorize('admin')];
 
+// WhatsApp order alerts (UnifyLead template messages).
+const UNIFYLEAD_MESSAGES_URL = 'https://unifylead.com/api/public/v1/messages/template';
+const UNIFYLEAD_API_TOKEN = process.env.UNIFYLEAD_API_TOKEN || 'ul_live_bb5fcaba68a52a178a_ct57S_VJQ2DjR2VcdNkf_vhU8_A6924uevkzPjT_M9E';
+const ORDER_ALERT_NUMBERS = ['919986439557', '917676301863'];
+
+const toWhatsAppNumber = (value) => {
+    const digits = String(value || '').replace(/\D/g, '');
+    if (!digits) {
+        return null;
+    }
+    return digits.length === 10 ? `91${digits}` : digits;
+};
+
+const buildOrderDetails = (orderCode, lines, total) => {
+    const items = lines
+        .map((line) => `${line.quantity} x ${line.product_name}`)
+        .join(', ');
+    return `Order ${orderCode}: ${items}. Total Rs ${total}.`;
+};
+
+const sendWhatsAppTemplate = async (to, variables) => {
+    const response = await fetch(UNIFYLEAD_MESSAGES_URL, {
+        method: 'POST',
+        headers: {
+            Authorization: `Bearer ${UNIFYLEAD_API_TOKEN}`,
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+            to,
+            templateName: 'order_confirmed_on_app',
+            language: 'en_US',
+            variables,
+        }),
+    });
+    if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        console.error('WhatsApp template error:', to, response.status, text);
+    }
+};
+
+const notifyOrderWhatsApp = async ({ name, phone, orderCode, lines, total }) => {
+    const details = buildOrderDetails(orderCode, lines, total);
+    const customerNumber = toWhatsAppNumber(phone);
+    const alerts = ORDER_ALERT_NUMBERS.map((adminNumber) =>
+        sendWhatsAppTemplate(adminNumber, [
+            `You got new Order from ${name || 'a customer'}, ${phone}`,
+            details,
+        ])
+    );
+    if (customerNumber) {
+        alerts.push(
+            sendWhatsAppTemplate(customerNumber, [name || 'Customer', details])
+        );
+    }
+    await Promise.allSettled(alerts);
+};
+
 const fetchOrderItems = async (orderIds) => {
     if (!orderIds.length) {
         return {};
@@ -247,6 +304,8 @@ router.post('/orders', async (req, res) => {
                 last_login_at = NOW()`,
             [phone, name]
         ).catch(() => {});
+
+        await notifyOrderWhatsApp({ name, phone, orderCode, lines, total });
 
         res.status(201).json({
             success: true,
