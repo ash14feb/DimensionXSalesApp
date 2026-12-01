@@ -15,6 +15,7 @@ const mosquesRoutes = require('./api/mosques');
 const arcadeRoutes = require('./api/arcadepayment');
 const targetsRoutes = require('./api/targets');
 const dreamcubeRoutes = require('./api/dreamcube');
+const mobileRoutes = require('./api/mobile');
 const app = express();
 
 // Middleware
@@ -23,8 +24,8 @@ app.use(cors({
   origin: process.env.CORS_ORIGIN || '*',
   credentials: true
 }));
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '12mb' }));
+app.use(express.urlencoded({ extended: true, limit: '12mb' }));
 
 // Health check endpoint
 app.get('/', (req, res) => {
@@ -47,6 +48,7 @@ app.use('/api/mosques', mosquesRoutes);
 app.use('/api/arcadepayment', arcadeRoutes);
 app.use('/api/targets', targetsRoutes);
 app.use('/api/dreamcube', dreamcubeRoutes);
+app.use('/api/mobile', mobileRoutes);
 
 // 404 handler
 app.use('*', (req, res) => {
