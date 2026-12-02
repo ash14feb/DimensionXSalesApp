@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../utils/database');
 const { authMiddleware, authorize } = require('../middleware/auth');
+const { sendBroadcast } = require('../utils/fcm');
 
 const ORDER_STATUSES = ['placed', 'confirmed', 'ready', 'completed', 'cancelled'];
 
@@ -23,6 +24,33 @@ const asMoney = (value) => {
 const asBool = (value) => (value === true || value === 1 || value === '1' ? 1 : 0);
 
 const requireAdmin = [authMiddleware, authorize('admin')];
+
+// Push notifications (Firebase Cloud Messaging).
+const pushToAllUsers = async ({ title, body, type = 'app', id = null }) => {
+    try {
+        const rows = await db.query('SELECT token FROM dx_push_tokens');
+        const tokens = rows.map((row) => row.token).filter(Boolean);
+        if (!tokens.length) {
+            return { configured: true, sent: 0, failed: 0, invalidTokens: [] };
+        }
+        const result = await sendBroadcast(tokens, {
+            title,
+            body,
+            data: { type, ...(id ? { id: String(id) } : {}) },
+        });
+        if (result.invalidTokens.length) {
+            const placeholders = result.invalidTokens.map(() => '?').join(',');
+            await db.query(
+                `DELETE FROM dx_push_tokens WHERE token IN (${placeholders})`,
+                result.invalidTokens
+            );
+        }
+        return result;
+    } catch (error) {
+        console.error('Push broadcast error:', error);
+        return { configured: false, sent: 0, failed: 0, invalidTokens: [] };
+    }
+};
 
 // WhatsApp order alerts (UnifyLead template messages).
 const UNIFYLEAD_MESSAGES_URL = 'https://unifylead.com/api/public/v1/messages/template';
@@ -129,6 +157,36 @@ router.post('/users/register', async (req, res) => {
     } catch (error) {
         console.error('Mobile register error:', error);
         res.status(500).json({ success: false, message: 'Could not record the mobile user' });
+    }
+});
+
+// @route   POST /api/mobile/users/push-token
+// @desc    Store the device's FCM token so it can receive notifications
+router.post('/users/push-token', async (req, res) => {
+    try {
+        const phone = normalizePhone(req.body.phone);
+        const token = String(req.body.token || '').trim();
+        if (!phone) {
+            return res.status(400).json({ success: false, message: 'A valid phone number is required' });
+        }
+        if (token.length < 20 || token.length > 255) {
+            return res.status(400).json({ success: false, message: 'A valid device token is required' });
+        }
+
+        await db.query(
+            `INSERT INTO dx_push_tokens (phone, token, platform)
+             VALUES (?, ?, 'android')
+             ON DUPLICATE KEY UPDATE
+                phone = VALUES(phone),
+                platform = VALUES(platform),
+                updated_at = NOW()`,
+            [phone, token]
+        );
+
+        res.json({ success: true, data: { phone } });
+    } catch (error) {
+        console.error('Push token error:', error);
+        res.status(500).json({ success: false, message: 'Could not register the device for notifications' });
     }
 });
 
@@ -475,6 +533,16 @@ router.post('/admin/offers', requireAdmin, async (req, res) => {
             ]
         );
         const [row] = await db.query('SELECT * FROM dx_offers WHERE id = ?', [header.insertId]);
+        if (row && Number(row.is_active) === 1) {
+            await pushToAllUsers({
+                title: `New offer: ${String(row.title).slice(0, 90)}`,
+                body: row.details
+                    ? String(row.details).slice(0, 160)
+                    : 'Tap to see the latest offer in the app.',
+                type: 'offer',
+                id: row.id,
+            });
+        }
         res.status(201).json({ success: true, data: row, message: 'Offer created' });
     } catch (error) {
         console.error('Create offer error:', error);
@@ -632,6 +700,16 @@ router.post('/admin/products', requireAdmin, async (req, res) => {
              LEFT JOIN dx_categories c ON c.id = p.category_id WHERE p.id = ?`,
             [header.insertId]
         );
+        if (row && Number(row.is_active) === 1) {
+            const price = asMoney(row.offer_price);
+            const mrp = asMoney(row.mrp);
+            await pushToAllUsers({
+                title: `New in shop: ${String(row.name).slice(0, 90)}`,
+                body: `Now ₹${price}${mrp > price ? ` (MRP ₹${mrp})` : ''}. Tap to shop.`,
+                type: 'product',
+                id: row.id,
+            });
+        }
         res.status(201).json({ success: true, data: row, message: 'Product created' });
     } catch (error) {
         console.error('Create product error:', error);
@@ -736,6 +814,42 @@ router.put('/admin/orders/:id/status', requireAdmin, async (req, res) => {
 });
 
 // Image upload (ImageKit proxy) -------------------------------------------------
+router.post('/admin/notifications', requireAdmin, async (req, res) => {
+    try {
+        const title = String(req.body.title || '').trim().slice(0, 120);
+        const body = String(req.body.body || '').trim().slice(0, 500);
+        const type = ['app', 'offer', 'product'].includes(req.body.type) ? req.body.type : 'app';
+        const targetId = req.body.id ? asInt(req.body.id, 0) : null;
+
+        if (!title || !body) {
+            return res.status(400).json({ success: false, message: 'Title and message are required' });
+        }
+
+        const result = await pushToAllUsers({
+            title,
+            body,
+            type,
+            id: targetId || null,
+        });
+
+        if (!result.configured) {
+            return res.status(503).json({
+                success: false,
+                message: 'Push notifications are not configured on the server yet',
+            });
+        }
+
+        res.json({
+            success: true,
+            data: { sent: result.sent, failed: result.failed },
+            message: `Notification sent to ${result.sent} device${result.sent === 1 ? '' : 's'}`,
+        });
+    } catch (error) {
+        console.error('Send notification error:', error);
+        res.status(500).json({ success: false, message: 'Could not send the notification' });
+    }
+});
+
 router.post('/admin/upload', requireAdmin, async (req, res) => {
     try {
         const privateKey = process.env.IMAGEKIT_PRIVATE_KEY;
