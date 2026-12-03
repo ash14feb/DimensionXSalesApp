@@ -24,7 +24,13 @@ app.use(cors({
   origin: process.env.CORS_ORIGIN || '*',
   credentials: true
 }));
-app.use(express.json({ limit: '12mb' }));
+// Keep the raw body so webhook signatures (Cashfree) can be verified.
+app.use(express.json({
+    limit: '12mb',
+    verify: (req, res, buf) => {
+        req.rawBody = buf;
+    }
+}));
 app.use(express.urlencoded({ extended: true, limit: '12mb' }));
 
 // Health check endpoint
