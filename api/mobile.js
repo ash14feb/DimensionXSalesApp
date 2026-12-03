@@ -135,6 +135,7 @@ const CASHFREE_CLIENT_SECRET = process.env.CASHFREE_CLIENT_SECRET || '';
 const CASHFREE_HOST = process.env.CASHFREE_ENV === 'production'
     ? 'https://api.cashfree.com/pg'
     : 'https://sandbox.cashfree.com/pg';
+const CASHFREE_SESSION_ENV = process.env.CASHFREE_ENV === 'production' ? 'PRODUCTION' : 'SANDBOX';
 const cashfreeConfigured = Boolean(CASHFREE_CLIENT_ID && CASHFREE_CLIENT_SECRET);
 
 const cashfreeRequest = async (path, options = {}) => {
@@ -176,8 +177,8 @@ const fetchCashfreeOrder = (orderCode) =>
     cashfreeRequest(`/orders/${encodeURIComponent(orderCode)}`);
 
 // Returns an active payment session for the order, creating the Cashfree order
-// on first use. Re-payments resume the existing session.
-const ensureCashfreePayment = async ({ orderCode, amount, phone, name }) => {
+// on first use. The session is persisted so retries always have a valid token.
+const ensureCashfreePayment = async ({ orderCode, amount, phone, name, savedSession = null }) => {
     let existing = null;
     try {
         existing = await fetchCashfreeOrder(orderCode);
@@ -192,15 +193,16 @@ const ensureCashfreePayment = async ({ orderCode, amount, phone, name }) => {
             error.status = 409;
             throw error;
         }
-        if (existing.payment_session_id) {
-            return existing.payment_session_id;
+        const sessionId = existing.payment_session_id || savedSession;
+        if (!sessionId) {
+            const error = new Error('This order can no longer be paid online');
+            error.status = 409;
+            throw error;
         }
-        const error = new Error('This order can no longer be paid online');
-        error.status = 409;
-        throw error;
+        return { sessionId, cfOrderId: existing.cf_order_id || null };
     }
     const created = await createCashfreeOrder({ orderCode, amount, phone, name });
-    return created.payment_session_id;
+    return { sessionId: created.payment_session_id, cfOrderId: created.cf_order_id || null };
 };
 
 const verifyCashfreeSignature = ({ timestamp, rawBody, signature }) => {
@@ -460,12 +462,19 @@ router.post('/orders', async (req, res) => {
                 paymentError = 'Online payments are not available right now.';
             } else {
                 try {
-                    paymentSessionId = await ensureCashfreePayment({
+                    const payment = await ensureCashfreePayment({
                         orderCode,
                         amount: total,
                         phone,
                         name,
                     });
+                    paymentSessionId = payment.sessionId;
+                    await db.query(
+                        `UPDATE dx_orders
+                         SET cf_payment_session = ?, cf_order_id = COALESCE(?, cf_order_id)
+                         WHERE id = ?`,
+                        [payment.sessionId, payment.cfOrderId, orderId]
+                    ).catch(() => {});
                 } catch (error) {
                     console.error('Cashfree order create error:', error.message);
                     paymentError = error.status === 409
@@ -487,6 +496,7 @@ router.post('/orders', async (req, res) => {
                 payment_method: paymentMethod,
                 payment_status: 'unpaid',
                 payment_session_id: paymentSessionId,
+                cashfree_env: CASHFREE_SESSION_ENV,
                 payment_error: paymentError,
                 items: lines,
             },
@@ -594,7 +604,7 @@ router.post('/orders/:id/pay', async (req, res) => {
         }
 
         const rows = await db.query(
-            `SELECT id, order_code, user_name, total_amount, payment_method, payment_status
+            `SELECT id, order_code, user_name, total_amount, payment_method, payment_status, cf_payment_session
              FROM dx_orders
              WHERE id = ? AND user_phone = ?`,
             [id, phone]
@@ -611,12 +621,22 @@ router.post('/orders/:id/pay', async (req, res) => {
             return res.status(400).json({ success: false, message: 'This order is set to pay at the store' });
         }
 
-        const paymentSessionId = await ensureCashfreePayment({
+        const payment = await ensureCashfreePayment({
             orderCode: order.order_code,
             amount: asMoney(order.total_amount),
             phone,
             name: order.user_name,
+            savedSession: order.cf_payment_session,
         });
+
+        if (payment.sessionId !== order.cf_payment_session || !order.cf_payment_session) {
+            await db.query(
+                `UPDATE dx_orders
+                 SET cf_payment_session = ?, cf_order_id = COALESCE(?, cf_order_id)
+                 WHERE id = ?`,
+                [payment.sessionId, payment.cfOrderId, id]
+            );
+        }
 
         if (order.payment_status === 'failed') {
             await db.query(
@@ -625,7 +645,10 @@ router.post('/orders/:id/pay', async (req, res) => {
             );
         }
 
-        res.json({ success: true, data: { payment_session_id: paymentSessionId } });
+        res.json({
+            success: true,
+            data: { payment_session_id: payment.sessionId, cashfree_env: CASHFREE_SESSION_ENV },
+        });
     } catch (error) {
         console.error('Cashfree payment start error:', error.message);
         const status = error.status === 409 ? 409 : 502;
