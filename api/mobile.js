@@ -220,12 +220,375 @@ const verifyCashfreeSignature = ({ timestamp, rawBody, signature }) => {
 };
 
 // ---------------------------------------------------------------------------
+// Dynamic tickets, loyalty points and ticket bookings.
+// ---------------------------------------------------------------------------
+
+const DEFAULT_POINTS_PER_RUPEE = 10;
+
+const slugify = (value) => {
+    const slug = String(value || '')
+        .toLowerCase()
+        .trim()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 80);
+    return slug || `ticket-${Date.now()}`;
+};
+
+const loadMobileSettings = async () => {
+    const rows = await db.query(
+        'SELECT signup_loyalty_points, points_per_rupee FROM dx_mobile_settings WHERE id = 1'
+    );
+    const row = rows[0] || {};
+    const rate = Number(row.points_per_rupee);
+    return {
+        signup_loyalty_points: Math.max(0, asInt(row.signup_loyalty_points, 0)),
+        points_per_rupee: Number.isFinite(rate) && rate > 0 ? rate : DEFAULT_POINTS_PER_RUPEE,
+    };
+};
+
+const getMobileUser = async (phone) => {
+    const rows = await db.query(
+        `SELECT u.id, u.phone, u.name, u.first_seen_at, u.last_login_at, u.login_count,
+                u.loyalty_points, u.total_points_earned,
+                (SELECT COUNT(*) FROM dx_mobile_bookings b
+                  WHERE b.user_phone = u.phone AND b.payment_status = 'paid' AND b.status = 'confirmed') AS bookings_count,
+                (SELECT COALESCE(SUM(b.total_amount), 0) FROM dx_mobile_bookings b
+                  WHERE b.user_phone = u.phone AND b.payment_status = 'paid' AND b.status = 'confirmed') AS total_spent
+         FROM dx_mobile_users u
+         WHERE u.phone = ?`,
+        [phone]
+    );
+    if (!rows.length) {
+        return null;
+    }
+    const user = rows[0];
+    return {
+        ...user,
+        loyalty_points: asInt(user.loyalty_points, 0),
+        total_points_earned: asInt(user.total_points_earned, 0),
+        bookings_count: asInt(user.bookings_count, 0),
+        total_spent: asMoney(user.total_spent),
+    };
+};
+
+const ensureMobileUser = async (phone, name = null, { touchLogin = true } = {}) => {
+    const existing = await getMobileUser(phone);
+    if (existing) {
+        if (touchLogin) {
+            await db.query(
+                `UPDATE dx_mobile_users
+                 SET name = COALESCE(?, name), login_count = login_count + 1, last_login_at = NOW()
+                 WHERE phone = ?`,
+                [name, phone]
+            );
+        } else if (name) {
+            await db.query(
+                'UPDATE dx_mobile_users SET name = COALESCE(name, ?) WHERE phone = ?',
+                [name, phone]
+            );
+        }
+        return { user: existing, isNew: false };
+    }
+
+    const settings = await loadMobileSettings();
+    const bonus = settings.signup_loyalty_points;
+    try {
+        await db.query(
+            `INSERT INTO dx_mobile_users
+                (phone, name, login_count, first_seen_at, last_login_at, loyalty_points, total_points_earned)
+             VALUES (?, ?, 1, NOW(), NOW(), ?, ?)`,
+            [phone, name, bonus, bonus]
+        );
+        if (bonus > 0) {
+            await db.query(
+                `INSERT INTO dx_loyalty_ledger
+                    (user_phone, kind, points, reference, note, balance_after)
+                 VALUES (?, 'signup', ?, 'SIGNUP', 'Welcome loyalty points', ?)`,
+                [phone, bonus, bonus]
+            );
+        }
+    } catch (error) {
+        // Another request created the user at the same time.
+        await db.query(
+            `UPDATE dx_mobile_users
+             SET name = COALESCE(?, name), login_count = login_count + 1, last_login_at = NOW()
+             WHERE phone = ?`,
+            [name, phone]
+        );
+    }
+
+    const user = await getMobileUser(phone);
+    return { user, isNew: true };
+};
+
+const normalizeTicketType = (row) => ({
+    id: asInt(row.id, 0),
+    category_id: asInt(row.category_id, 0),
+    label: row.label,
+    description: row.description || null,
+    original_price: asMoney(row.original_price),
+    offer_price: asMoney(row.offer_price),
+    loyalty_points: Math.max(0, asInt(row.loyalty_points, 0)),
+    persons_count: Math.max(1, asInt(row.persons_count, 1)),
+    is_active: asInt(row.is_active, 1),
+    sort_order: asInt(row.sort_order, 0),
+});
+
+const fetchTicketCatalog = async (includeInactive = false) => {
+    let categorySql = `SELECT id, slug, name, tagline, description, image_url, cta_label,
+                              is_active, sort_order
+                       FROM dx_ticket_categories`;
+    if (!includeInactive) {
+        categorySql += ' WHERE is_active = 1';
+    }
+    categorySql += ' ORDER BY sort_order ASC, id ASC';
+    const categories = await db.query(categorySql);
+    const ids = categories.map((category) => category.id);
+    const grouped = new Map();
+    if (ids.length) {
+        const placeholders = ids.map(() => '?').join(',');
+        const typeRows = await db.query(
+            `SELECT id, category_id, label, description, original_price, offer_price,
+                    loyalty_points, persons_count, is_active, sort_order
+             FROM dx_ticket_types
+             WHERE category_id IN (${placeholders})
+               ${includeInactive ? '' : 'AND is_active = 1'}
+             ORDER BY sort_order ASC, id ASC`,
+            ids
+        );
+        typeRows.forEach((row) => {
+            if (!grouped.has(row.category_id)) {
+                grouped.set(row.category_id, []);
+            }
+            grouped.get(row.category_id).push(normalizeTicketType(row));
+        });
+    }
+    return categories.map((category) => ({
+        id: asInt(category.id, 0),
+        slug: category.slug,
+        name: category.name,
+        tagline: category.tagline || null,
+        description: category.description || null,
+        image_url: category.image_url || null,
+        cta_label: category.cta_label || null,
+        is_active: asInt(category.is_active, 1),
+        sort_order: asInt(category.sort_order, 0),
+        ticket_types: grouped.get(category.id) || [],
+    }));
+};
+
+const fetchBookingItems = async (bookingIds) => {
+    if (!bookingIds.length) {
+        return {};
+    }
+    const placeholders = bookingIds.map(() => '?').join(',');
+    const rows = await db.query(
+        `SELECT booking_id, ticket_type_id, label, original_price, offer_price,
+                loyalty_points, quantity, line_total, points_total
+         FROM dx_mobile_booking_items
+         WHERE booking_id IN (${placeholders})
+         ORDER BY id ASC`,
+        bookingIds
+    );
+    const grouped = {};
+    rows.forEach((row) => {
+        (grouped[row.booking_id] = grouped[row.booking_id] || []).push(row);
+    });
+    return grouped;
+};
+
+const serializeBooking = (row, items = []) => ({
+    id: row.booking_code,
+    db_id: asInt(row.id, 0),
+    booking_code: row.booking_code,
+    category_id: row.category_id === null || row.category_id === undefined ? null : asInt(row.category_id, 0),
+    category_slug: row.category_slug || null,
+    category_name: row.category_name,
+    category_image: row.category_image || null,
+    title: row.title,
+    subtitle: row.subtitle || null,
+    date_label: row.date_label,
+    slot: row.time_slot,
+    people_label: row.people_label,
+    ticket_count: asInt(row.ticket_count, 0),
+    subtotal: asMoney(row.subtotal),
+    discount: asMoney(row.discount),
+    total_amount: asMoney(row.total_amount),
+    points_earned: Math.max(0, asInt(row.points_earned, 0)),
+    points_redeemed: Math.max(0, asInt(row.points_redeemed, 0)),
+    status: row.status,
+    payment_status: row.payment_status,
+    payment_method: row.payment_method || 'online',
+    paid_amount: row.paid_amount === null || row.paid_amount === undefined ? null : asMoney(row.paid_amount),
+    paid_at: row.paid_at || null,
+    created_at: row.created_at,
+    items: (items || []).map((item) => ({
+        ticket_type_id: item.ticket_type_id === null || item.ticket_type_id === undefined
+            ? null
+            : asInt(item.ticket_type_id, 0),
+        label: item.label,
+        original_price: asMoney(item.original_price),
+        offer_price: asMoney(item.offer_price),
+        loyalty_points: Math.max(0, asInt(item.loyalty_points, 0)),
+        quantity: Math.max(1, asInt(item.quantity, 1)),
+        line_total: asMoney(item.line_total),
+        points_total: Math.max(0, asInt(item.points_total, 0)),
+    })),
+});
+
+const loadBookingWithItems = async (whereSql, params) => {
+    const rows = await db.query(
+        `SELECT * FROM dx_mobile_bookings WHERE ${whereSql} ORDER BY id DESC`,
+        params
+    );
+    const itemsByBooking = await fetchBookingItems(rows.map((row) => row.id));
+    return rows.map((row) => serializeBooking(row, itemsByBooking[row.id] || []));
+};
+
+const finalizeBookingPaid = async (bookingCode, { cfOrderId = null, cfPaymentId = null, paidAmount = null } = {}) => {
+    const conn = await db.getConnection();
+    let booking = null;
+    try {
+        await conn.beginTransaction();
+        const [rows] = await conn.execute(
+            'SELECT * FROM dx_mobile_bookings WHERE booking_code = ? FOR UPDATE',
+            [bookingCode]
+        );
+        booking = rows[0] || null;
+        if (!booking) {
+            await conn.rollback();
+            return null;
+        }
+        if (booking.payment_status === 'paid') {
+            await conn.commit();
+            return booking;
+        }
+
+        const amount = paidAmount === null || paidAmount === undefined || !Number.isFinite(Number(paidAmount))
+            ? asMoney(booking.total_amount)
+            : asMoney(paidAmount);
+
+        await conn.execute(
+            `UPDATE dx_mobile_bookings
+             SET payment_status = 'paid',
+                 status = 'confirmed',
+                 paid_amount = ?,
+                 paid_at = NOW(),
+                 cf_order_id = COALESCE(?, cf_order_id),
+                 cf_payment_id = COALESCE(?, cf_payment_id)
+             WHERE id = ?`,
+            [amount, cfOrderId, cfPaymentId, booking.id]
+        );
+
+        const redeemed = Math.max(0, asInt(booking.points_redeemed, 0));
+        const earned = Math.max(0, asInt(booking.points_earned, 0));
+        if (redeemed > 0) {
+            await conn.execute(
+                `UPDATE dx_mobile_users
+                 SET loyalty_points = GREATEST(0, loyalty_points - ?)
+                 WHERE phone = ?`,
+                [redeemed, booking.user_phone]
+            );
+        }
+        if (earned > 0) {
+            await conn.execute(
+                `UPDATE dx_mobile_users
+                 SET loyalty_points = loyalty_points + ?,
+                     total_points_earned = total_points_earned + ?
+                 WHERE phone = ?`,
+                [earned, earned, booking.user_phone]
+            );
+        }
+
+        const [userRows] = await conn.execute(
+            'SELECT loyalty_points FROM dx_mobile_users WHERE phone = ?',
+            [booking.user_phone]
+        );
+        const balanceAfter = asInt(userRows[0] && userRows[0].loyalty_points, 0);
+        if (earned > 0) {
+            await conn.execute(
+                `INSERT INTO dx_loyalty_ledger
+                    (user_phone, kind, points, reference, note, balance_after)
+                 VALUES (?, 'booking_earned', ?, ?, ?, ?)`,
+                [booking.user_phone, earned, booking.booking_code, `${booking.title} booking reward`, balanceAfter]
+            );
+        }
+        if (redeemed > 0) {
+            await conn.execute(
+                `INSERT INTO dx_loyalty_ledger
+                    (user_phone, kind, points, reference, note, balance_after)
+                 VALUES (?, 'booking_redeemed', ?, ?, ?, ?)`,
+                [booking.user_phone, -redeemed, booking.booking_code, `${booking.title} booking discount`, balanceAfter]
+            );
+        }
+
+        await conn.commit();
+        return {
+            ...booking,
+            payment_status: 'paid',
+            status: 'confirmed',
+            paid_amount: amount,
+            cf_payment_id: cfPaymentId || booking.cf_payment_id,
+        };
+    } catch (error) {
+        await conn.rollback().catch(() => {});
+        throw error;
+    } finally {
+        conn.release();
+    }
+};
+
+const markBookingFailed = async (bookingCode, { cfOrderId = null, cfPaymentId = null } = {}) => {
+    const rows = await db.query(
+        'SELECT id, payment_status FROM dx_mobile_bookings WHERE booking_code = ?',
+        [bookingCode]
+    );
+    if (!rows.length) {
+        return false;
+    }
+    await db.query(
+        `UPDATE dx_mobile_bookings
+         SET payment_status = 'failed',
+             status = 'failed',
+             cf_order_id = COALESCE(?, cf_order_id),
+             cf_payment_id = COALESCE(?, cf_payment_id)
+         WHERE booking_code = ? AND payment_status = 'unpaid'`,
+        [cfOrderId, cfPaymentId, bookingCode]
+    );
+    return true;
+};
+
+const reconcileBookingPayment = async (booking) => {
+    if (booking.payment_status === 'paid' || !cashfreeConfigured) {
+        return;
+    }
+    try {
+        const cfOrder = await fetchCashfreeOrder(booking.booking_code);
+        if (cfOrder.order_status === 'PAID') {
+            await finalizeBookingPaid(booking.booking_code, {
+                cfOrderId: cfOrder.cf_order_id || null,
+                paidAmount: cfOrder.order_amount ?? booking.total_amount,
+            });
+        } else if (['EXPIRED', 'TERMINATED'].includes(cfOrder.order_status) && booking.payment_status === 'unpaid') {
+            await markBookingFailed(booking.booking_code, {
+                cfOrderId: cfOrder.cf_order_id || null,
+            });
+        }
+    } catch (error) {
+        if (error.status !== 404) {
+            console.error('Cashfree booking status error:', error.message);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Public endpoints used by the DimensionXSmartConnect mobile app.
 // The app signs in with a mobile number only, so these are keyed by phone.
 // ---------------------------------------------------------------------------
 
 // @route   POST /api/mobile/users/register
-// @desc    Record a mobile user on login (keeps name in sync with DX customers)
+// @desc    Record a mobile user on login; new users receive signup loyalty points
 router.post('/users/register', async (req, res) => {
     try {
         const phone = normalizePhone(req.body.phone);
@@ -233,21 +596,48 @@ router.post('/users/register', async (req, res) => {
             return res.status(400).json({ success: false, message: 'A valid phone number is required' });
         }
         const name = req.body.name ? String(req.body.name).trim().slice(0, 150) : null;
+        const { user, isNew } = await ensureMobileUser(phone, name, { touchLogin: true });
 
-        await db.query(
-            `INSERT INTO dx_mobile_users (phone, name, login_count, first_seen_at, last_login_at)
-             VALUES (?, ?, 1, NOW(), NOW())
-             ON DUPLICATE KEY UPDATE
-                name = COALESCE(VALUES(name), name),
-                login_count = login_count + 1,
-                last_login_at = NOW()`,
-            [phone, name]
-        );
-
-        res.json({ success: true, data: { phone, name } });
+        res.json({
+            success: true,
+            data: {
+                ...user,
+                is_new: isNew,
+            },
+        });
     } catch (error) {
         console.error('Mobile register error:', error);
         res.status(500).json({ success: false, message: 'Could not record the mobile user' });
+    }
+});
+
+// @route   GET /api/mobile/users/me?phone=
+// @desc    Loyalty points and profile for a signed-in mobile user
+router.get('/users/me', async (req, res) => {
+    try {
+        const phone = normalizePhone(req.query.phone);
+        if (!phone) {
+            return res.status(400).json({ success: false, message: 'A valid phone number is required' });
+        }
+        const user = await getMobileUser(phone);
+        if (!user) {
+            return res.status(404).json({ success: false, message: 'Mobile user not found' });
+        }
+        res.json({ success: true, data: user });
+    } catch (error) {
+        console.error('Mobile user profile error:', error);
+        res.status(500).json({ success: false, message: 'Could not load the mobile user' });
+    }
+});
+
+// @route   GET /api/mobile/settings
+router.get('/settings', async (req, res) => {
+    try {
+        const settings = await loadMobileSettings();
+        res.json({ success: true, data: settings });
+    } catch (error) {
+        console.error('Mobile settings error:', error);
+        res.status(500).json({ success: false, message: 'Could not load mobile settings' });
     }
 });
 
@@ -346,6 +736,277 @@ router.get('/products', async (req, res) => {
     } catch (error) {
         console.error('Mobile products error:', error);
         res.status(500).json({ success: false, message: 'Could not load products' });
+    }
+});
+
+// @route   GET /api/mobile/tickets
+// @desc    Active ticket categories with their pricing tiers and mobile settings
+router.get('/tickets', async (req, res) => {
+    try {
+        const [categories, settings] = await Promise.all([
+            fetchTicketCatalog(false),
+            loadMobileSettings(),
+        ]);
+        res.json({ success: true, data: { categories, settings } });
+    } catch (error) {
+        console.error('Mobile tickets error:', error);
+        res.status(500).json({ success: false, message: 'Could not load tickets' });
+    }
+});
+
+// @route   POST /api/mobile/bookings/checkout
+// @desc    Create a pending booking + Cashfree order. Booking is only confirmed on payment success.
+router.post('/bookings/checkout', async (req, res) => {
+    try {
+        const phone = normalizePhone(req.body.phone);
+        if (!phone) {
+            return res.status(400).json({ success: false, message: 'A valid phone number is required' });
+        }
+        if (!cashfreeConfigured) {
+            return res.status(503).json({ success: false, message: 'Online payments are not available right now' });
+        }
+
+        const categoryId = asInt(req.body.category_id, 0);
+        const requestedItems = Array.isArray(req.body.items) ? req.body.items : [];
+        const quantities = new Map();
+        requestedItems.forEach((item) => {
+            const typeId = asInt(item.ticket_type_id, 0);
+            const qty = Math.max(0, Math.min(50, asInt(item.quantity, 0)));
+            if (typeId > 0 && qty > 0) {
+                quantities.set(typeId, (quantities.get(typeId) || 0) + qty);
+            }
+        });
+        if (categoryId <= 0 || quantities.size === 0) {
+            return res.status(400).json({ success: false, message: 'Select at least one ticket' });
+        }
+
+        const categoryRows = await db.query(
+            `SELECT id, slug, name, tagline, description, image_url, cta_label
+             FROM dx_ticket_categories
+             WHERE id = ? AND is_active = 1`,
+            [categoryId]
+        );
+        if (!categoryRows.length) {
+            return res.status(404).json({ success: false, message: 'This ticket category is not available' });
+        }
+        const category = categoryRows[0];
+
+        const typeIds = [...quantities.keys()];
+        const placeholders = typeIds.map(() => '?').join(',');
+        const typeRows = await db.query(
+            `SELECT id, category_id, label, original_price, offer_price, loyalty_points, persons_count
+             FROM dx_ticket_types
+             WHERE id IN (${placeholders}) AND category_id = ? AND is_active = 1`,
+            [...typeIds, categoryId]
+        );
+        const typeMap = new Map(typeRows.map((row) => [asInt(row.id, 0), row]));
+
+        let subtotal = 0;
+        let pointsEarned = 0;
+        let ticketCount = 0;
+        const lines = [];
+        typeIds.forEach((typeId) => {
+            const type = typeMap.get(typeId);
+            if (!type) {
+                return;
+            }
+            const quantity = quantities.get(typeId);
+            const offerPrice = asMoney(type.offer_price);
+            const originalPrice = asMoney(type.original_price);
+            const unitPoints = Math.max(0, asInt(type.loyalty_points, 0));
+            const lineTotal = asMoney(offerPrice * quantity);
+            const pointsTotal = unitPoints * quantity;
+            const persons = Math.max(1, asInt(type.persons_count, 1));
+            subtotal = asMoney(subtotal + lineTotal);
+            pointsEarned += pointsTotal;
+            ticketCount += quantity * persons;
+            lines.push({
+                ticket_type_id: typeId,
+                label: type.label,
+                original_price: originalPrice,
+                offer_price: offerPrice,
+                loyalty_points: unitPoints,
+                quantity,
+                line_total: lineTotal,
+                points_total: pointsTotal,
+            });
+        });
+        if (!lines.length || subtotal <= 0) {
+            return res.status(400).json({ success: false, message: 'No valid tickets selected' });
+        }
+
+        const dateLabel = String(req.body.date_label || '').trim().slice(0, 60);
+        const slot = String(req.body.slot || '').trim().slice(0, 80);
+        if (!dateLabel || !slot) {
+            return res.status(400).json({ success: false, message: 'Select a date and time slot' });
+        }
+
+        const name = req.body.name
+            ? String(req.body.name).trim().slice(0, 150)
+            : (await ensureMobileUser(phone, null, { touchLogin: false })).user.name;
+        const { user } = await ensureMobileUser(phone, name || null, { touchLogin: false });
+
+        const settings = await loadMobileSettings();
+        const rate = settings.points_per_rupee;
+        let discount = 0;
+        let pointsRedeemed = 0;
+        if (req.body.redeem_points === true && Math.max(0, asInt(user.loyalty_points, 0)) > 0) {
+            const reservedRows = await db.query(
+                `SELECT COALESCE(SUM(points_redeemed), 0) AS reserved
+                 FROM dx_mobile_bookings
+                 WHERE user_phone = ? AND payment_status = 'unpaid' AND status = 'pending'
+                   AND created_at > DATE_SUB(NOW(), INTERVAL 30 MINUTE)`,
+                [phone]
+            );
+            const reserved = asInt(reservedRows[0] && reservedRows[0].reserved, 0);
+            const usable = Math.max(0, asInt(user.loyalty_points, 0) - reserved);
+            const maxDiscount = Math.max(0, Math.floor(subtotal - 1));
+            const maxByPoints = Math.floor(usable / rate);
+            discount = Math.min(maxDiscount, maxByPoints);
+            pointsRedeemed = Math.round(discount * rate);
+        }
+        const payable = asMoney(subtotal - discount);
+        if (payable <= 0) {
+            return res.status(400).json({ success: false, message: 'Could not calculate the payable amount' });
+        }
+
+        const peopleLabel = lines
+            .map((line) => `${line.quantity} × ${line.label}`)
+            .join(', ')
+            .slice(0, 300);
+        const title = category.name;
+        const subtitle = (category.tagline || category.description || category.name || '').slice(0, 300);
+
+        const tempCode = `T${Date.now()}${Math.floor(Math.random() * 1000)}`;
+        const conn = await db.getConnection();
+        let bookingId;
+        let bookingCode;
+        try {
+            await conn.beginTransaction();
+            const [header] = await conn.execute(
+                `INSERT INTO dx_mobile_bookings
+                    (booking_code, user_phone, user_name, category_id, category_slug, category_name,
+                     category_image, title, subtitle, date_label, time_slot, people_label, ticket_count,
+                     subtotal, discount, total_amount, points_earned, points_redeemed, status, payment_method, payment_status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'online', 'unpaid')`,
+                [
+                    tempCode, phone, name, category.id, category.slug, category.name,
+                    category.image_url || null, title, subtitle, dateLabel, slot, peopleLabel, ticketCount,
+                    subtotal, discount, payable, pointsEarned, pointsRedeemed,
+                ]
+            );
+            bookingId = header.insertId;
+            bookingCode = `DXB${String(bookingId).padStart(8, '0')}`;
+            await conn.execute('UPDATE dx_mobile_bookings SET booking_code = ? WHERE id = ?', [bookingCode, bookingId]);
+
+            for (const line of lines) {
+                await conn.execute(
+                    `INSERT INTO dx_mobile_booking_items
+                        (booking_id, ticket_type_id, label, original_price, offer_price, loyalty_points,
+                         quantity, line_total, points_total)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                    [
+                        bookingId, line.ticket_type_id, line.label, line.original_price, line.offer_price,
+                        line.loyalty_points, line.quantity, line.line_total, line.points_total,
+                    ]
+                );
+            }
+            await conn.commit();
+        } catch (error) {
+            await conn.rollback().catch(() => {});
+            throw error;
+        } finally {
+            conn.release();
+        }
+
+        let payment;
+        try {
+            payment = await ensureCashfreePayment({
+                orderCode: bookingCode,
+                amount: payable,
+                phone,
+                name,
+            });
+        } catch (error) {
+            console.error('Cashfree booking create error:', error.message);
+            await markBookingFailed(bookingCode);
+            const status = error.status === 409 ? 409 : 502;
+            return res.status(status).json({
+                success: false,
+                message: status === 409 ? error.message : 'Could not start the online payment',
+            });
+        }
+
+        await db.query(
+            `UPDATE dx_mobile_bookings
+             SET cf_payment_session = ?, cf_order_id = COALESCE(?, cf_order_id)
+             WHERE id = ?`,
+            [payment.sessionId, payment.cfOrderId, bookingId]
+        );
+
+        const [booking] = await loadBookingWithItems('booking_code = ?', [bookingCode]);
+        res.status(201).json({
+            success: true,
+            data: {
+                ...booking,
+                payment_session_id: payment.sessionId,
+                cashfree_env: CASHFREE_SESSION_ENV,
+            },
+        });
+    } catch (error) {
+        console.error('Mobile booking checkout error:', error);
+        res.status(500).json({ success: false, message: 'Could not start the booking payment' });
+    }
+});
+
+// @route   GET /api/mobile/bookings?phone=
+// @desc    Confirmed (paid) bookings for a mobile user
+router.get('/bookings', async (req, res) => {
+    try {
+        const phone = normalizePhone(req.query.phone);
+        if (!phone) {
+            return res.status(400).json({ success: false, message: 'A valid phone number is required' });
+        }
+        const bookings = await loadBookingWithItems(
+            `user_phone = ? AND payment_status = 'paid' AND status = 'confirmed'`,
+            [phone]
+        );
+        res.json({ success: true, data: bookings });
+    } catch (error) {
+        console.error('Mobile bookings error:', error);
+        res.status(500).json({ success: false, message: 'Could not load bookings' });
+    }
+});
+
+// @route   GET /api/mobile/bookings/:id/payment?phone=
+// @desc    Payment status for a booking (reconciles with Cashfree on demand)
+router.get('/bookings/:id/payment', async (req, res) => {
+    try {
+        const phone = normalizePhone(req.query.phone);
+        const rawId = String(req.params.id || '').trim();
+        if (!phone || !rawId) {
+            return res.status(400).json({ success: false, message: 'A valid phone number is required' });
+        }
+        const numericId = asInt(rawId, 0);
+        const rows = numericId > 0
+            ? await db.query(
+                'SELECT * FROM dx_mobile_bookings WHERE id = ? AND user_phone = ?',
+                [numericId, phone]
+            )
+            : await db.query(
+                'SELECT * FROM dx_mobile_bookings WHERE booking_code = ? AND user_phone = ?',
+                [rawId.toUpperCase(), phone]
+            );
+        if (!rows.length) {
+            return res.status(404).json({ success: false, message: 'Booking not found' });
+        }
+        await reconcileBookingPayment(rows[0]);
+        const bookingId = asInt(rows[0].id, 0);
+        const [booking] = await loadBookingWithItems('id = ? AND user_phone = ?', [bookingId, phone]);
+        res.json({ success: true, data: booking });
+    } catch (error) {
+        console.error('Mobile booking payment status error:', error);
+        res.status(500).json({ success: false, message: 'Could not load payment status' });
     }
 });
 
@@ -682,30 +1343,43 @@ router.post('/payments/webhook', async (req, res) => {
 
         const paymentStatus = String(payment.payment_status || '').toUpperCase();
         if (payload.type === 'PAYMENT_SUCCESS_WEBHOOK' || paymentStatus === 'SUCCESS') {
-            await db.query(
-                `UPDATE dx_orders
-                 SET payment_status = 'paid',
-                     cf_order_id = COALESCE(?, cf_order_id),
-                     cf_payment_id = COALESCE(?, cf_payment_id),
-                     paid_amount = ?,
-                     paid_at = NOW()
-                 WHERE order_code = ? AND payment_status <> 'paid'`,
-                [
-                    order.cf_order_id || null,
-                    payment.cf_payment_id || null,
-                    asMoney(payment.payment_amount ?? order.order_amount),
-                    orderCode,
-                ]
-            );
+            const booking = await finalizeBookingPaid(orderCode, {
+                cfOrderId: order.cf_order_id || null,
+                cfPaymentId: payment.cf_payment_id || null,
+                paidAmount: payment.payment_amount ?? order.order_amount,
+            });
+            if (!booking) {
+                await db.query(
+                    `UPDATE dx_orders
+                     SET payment_status = 'paid',
+                         cf_order_id = COALESCE(?, cf_order_id),
+                         cf_payment_id = COALESCE(?, cf_payment_id),
+                         paid_amount = ?,
+                         paid_at = NOW()
+                     WHERE order_code = ? AND payment_status <> 'paid'`,
+                    [
+                        order.cf_order_id || null,
+                        payment.cf_payment_id || null,
+                        asMoney(payment.payment_amount ?? order.order_amount),
+                        orderCode,
+                    ]
+                );
+            }
         } else if (payload.type === 'PAYMENT_FAILED_WEBHOOK' || paymentStatus === 'FAILED') {
-            await db.query(
-                `UPDATE dx_orders
-                 SET payment_status = 'failed',
-                     cf_order_id = COALESCE(?, cf_order_id),
-                     cf_payment_id = COALESCE(?, cf_payment_id)
-                 WHERE order_code = ? AND payment_status = 'unpaid'`,
-                [order.cf_order_id || null, payment.cf_payment_id || null, orderCode]
-            );
+            const bookingFailed = await markBookingFailed(orderCode, {
+                cfOrderId: order.cf_order_id || null,
+                cfPaymentId: payment.cf_payment_id || null,
+            });
+            if (!bookingFailed) {
+                await db.query(
+                    `UPDATE dx_orders
+                     SET payment_status = 'failed',
+                         cf_order_id = COALESCE(?, cf_order_id),
+                         cf_payment_id = COALESCE(?, cf_payment_id)
+                     WHERE order_code = ? AND payment_status = 'unpaid'`,
+                    [order.cf_order_id || null, payment.cf_payment_id || null, orderCode]
+                );
+            }
         }
 
         res.json({ success: true });
@@ -723,19 +1397,279 @@ router.post('/payments/webhook', async (req, res) => {
 router.get('/admin/users', requireAdmin, async (req, res) => {
     try {
         const params = [];
-        let sql = 'SELECT id, phone, name, first_seen_at, last_login_at, login_count FROM dx_mobile_users';
+        let sql = `SELECT u.id, u.phone, u.name, u.first_seen_at, u.last_login_at, u.login_count,
+                          u.loyalty_points, u.total_points_earned,
+                          (SELECT COUNT(*) FROM dx_mobile_bookings b
+                            WHERE b.user_phone = u.phone AND b.payment_status = 'paid' AND b.status = 'confirmed') AS bookings_count,
+                          (SELECT COALESCE(SUM(b.total_amount), 0) FROM dx_mobile_bookings b
+                            WHERE b.user_phone = u.phone AND b.payment_status = 'paid' AND b.status = 'confirmed') AS total_spent
+                   FROM dx_mobile_users u`;
         const q = String(req.query.q || '').trim();
         if (q) {
-            sql += ' WHERE phone LIKE ? OR name LIKE ?';
+            sql += ' WHERE u.phone LIKE ? OR u.name LIKE ?';
             params.push(`%${q}%`, `%${q}%`);
         }
-        sql += ' ORDER BY last_login_at DESC LIMIT 500';
+        sql += ' ORDER BY u.last_login_at DESC LIMIT 500';
 
         const rows = await db.query(sql, params);
-        res.json({ success: true, data: rows });
+        res.json({
+            success: true,
+            data: rows.map((row) => ({
+                ...row,
+                loyalty_points: asInt(row.loyalty_points, 0),
+                total_points_earned: asInt(row.total_points_earned, 0),
+                bookings_count: asInt(row.bookings_count, 0),
+                total_spent: asMoney(row.total_spent),
+            })),
+        });
     } catch (error) {
         console.error('Admin mobile users error:', error);
         res.status(500).json({ success: false, message: 'Could not load mobile users' });
+    }
+});
+
+// Mobile general settings ------------------------------------------------------
+router.get('/admin/settings', requireAdmin, async (req, res) => {
+    try {
+        const settings = await loadMobileSettings();
+        res.json({ success: true, data: settings });
+    } catch (error) {
+        console.error('Admin mobile settings error:', error);
+        res.status(500).json({ success: false, message: 'Could not load mobile settings' });
+    }
+});
+
+router.put('/admin/settings', requireAdmin, async (req, res) => {
+    try {
+        const signupPoints = asInt(req.body.signup_loyalty_points, -1);
+        const rate = Number(req.body.points_per_rupee);
+        if (signupPoints < 0) {
+            return res.status(400).json({ success: false, message: 'Signup loyalty points must be 0 or more' });
+        }
+        if (!Number.isFinite(rate) || rate <= 0) {
+            return res.status(400).json({ success: false, message: 'Points per rupee must be greater than 0' });
+        }
+        await db.query(
+            `INSERT INTO dx_mobile_settings (id, signup_loyalty_points, points_per_rupee)
+             VALUES (1, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                signup_loyalty_points = VALUES(signup_loyalty_points),
+                points_per_rupee = VALUES(points_per_rupee)`,
+            [signupPoints, Math.round(rate * 100) / 100]
+        );
+        const settings = await loadMobileSettings();
+        res.json({ success: true, message: 'Mobile settings updated', data: settings });
+    } catch (error) {
+        console.error('Update mobile settings error:', error);
+        res.status(500).json({ success: false, message: 'Could not update mobile settings' });
+    }
+});
+
+// Mobile ticket categories & pricing tiers -------------------------------------
+router.get('/admin/tickets', requireAdmin, async (req, res) => {
+    try {
+        const categories = await fetchTicketCatalog(true);
+        res.json({ success: true, data: categories });
+    } catch (error) {
+        console.error('Admin tickets error:', error);
+        res.status(500).json({ success: false, message: 'Could not load tickets' });
+    }
+});
+
+router.post('/admin/ticket-categories', requireAdmin, async (req, res) => {
+    try {
+        const name = String(req.body.name || '').trim().slice(0, 150);
+        if (!name) {
+            return res.status(400).json({ success: false, message: 'Category name is required' });
+        }
+        const slug = slugify(req.body.slug || name);
+        await db.query(
+            `INSERT INTO dx_ticket_categories
+                (slug, name, tagline, description, image_url, cta_label, is_active, sort_order)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                slug,
+                name,
+                req.body.tagline ? String(req.body.tagline).trim().slice(0, 200) : null,
+                req.body.description ? String(req.body.description).trim() : null,
+                req.body.image_url ? String(req.body.image_url).trim().slice(0, 500) : null,
+                req.body.cta_label ? String(req.body.cta_label).trim().slice(0, 80) : null,
+                req.body.is_active === undefined ? 1 : asBool(req.body.is_active),
+                asInt(req.body.sort_order, 0),
+            ]
+        );
+        const categories = await fetchTicketCatalog(true);
+        res.status(201).json({ success: true, message: 'Ticket category added', data: categories });
+    } catch (error) {
+        console.error('Add ticket category error:', error);
+        const duplicate = error && (error.code === 'ER_DUP_ENTRY' || /Duplicate/i.test(String(error.message)));
+        res.status(duplicate ? 409 : 500).json({
+            success: false,
+            message: duplicate ? 'A ticket category with this slug already exists' : 'Could not add ticket category',
+        });
+    }
+});
+
+router.put('/admin/ticket-categories/:id', requireAdmin, async (req, res) => {
+    try {
+        const id = asInt(req.params.id, 0);
+        const existing = await db.query('SELECT id, slug FROM dx_ticket_categories WHERE id = ?', [id]);
+        if (!existing.length) {
+            return res.status(404).json({ success: false, message: 'Ticket category not found' });
+        }
+        const name = String(req.body.name || '').trim().slice(0, 150);
+        if (!name) {
+            return res.status(400).json({ success: false, message: 'Category name is required' });
+        }
+        const slug = slugify(req.body.slug || name);
+        await db.query(
+            `UPDATE dx_ticket_categories
+             SET slug = ?, name = ?, tagline = ?, description = ?, image_url = ?,
+                 cta_label = ?, is_active = ?, sort_order = ?
+             WHERE id = ?`,
+            [
+                slug,
+                name,
+                req.body.tagline ? String(req.body.tagline).trim().slice(0, 200) : null,
+                req.body.description ? String(req.body.description).trim() : null,
+                req.body.image_url ? String(req.body.image_url).trim().slice(0, 500) : null,
+                req.body.cta_label ? String(req.body.cta_label).trim().slice(0, 80) : null,
+                req.body.is_active === undefined ? 1 : asBool(req.body.is_active),
+                asInt(req.body.sort_order, 0),
+                id,
+            ]
+        );
+        const categories = await fetchTicketCatalog(true);
+        res.json({ success: true, message: 'Ticket category updated', data: categories });
+    } catch (error) {
+        console.error('Update ticket category error:', error);
+        const duplicate = error && (error.code === 'ER_DUP_ENTRY' || /Duplicate/i.test(String(error.message)));
+        res.status(duplicate ? 409 : 500).json({
+            success: false,
+            message: duplicate ? 'A ticket category with this slug already exists' : 'Could not update ticket category',
+        });
+    }
+});
+
+router.delete('/admin/ticket-categories/:id', requireAdmin, async (req, res) => {
+    try {
+        const id = asInt(req.params.id, 0);
+        await db.query('DELETE FROM dx_ticket_categories WHERE id = ?', [id]);
+        res.json({ success: true, message: 'Ticket category deleted' });
+    } catch (error) {
+        console.error('Delete ticket category error:', error);
+        res.status(500).json({ success: false, message: 'Could not delete ticket category' });
+    }
+});
+
+router.post('/admin/ticket-types', requireAdmin, async (req, res) => {
+    try {
+        const categoryId = asInt(req.body.category_id, 0);
+        const label = String(req.body.label || '').trim().slice(0, 120);
+        if (!categoryId || !label) {
+            return res.status(400).json({ success: false, message: 'Category and ticket label are required' });
+        }
+        const category = await db.query('SELECT id FROM dx_ticket_categories WHERE id = ?', [categoryId]);
+        if (!category.length) {
+            return res.status(404).json({ success: false, message: 'Ticket category not found' });
+        }
+        const originalPrice = Math.max(0, asMoney(req.body.original_price));
+        const offerPrice = Math.max(0, asMoney(req.body.offer_price));
+        await db.query(
+            `INSERT INTO dx_ticket_types
+                (category_id, label, description, original_price, offer_price, loyalty_points,
+                 persons_count, is_active, sort_order)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                categoryId,
+                label,
+                req.body.description ? String(req.body.description).trim().slice(0, 255) : null,
+                originalPrice,
+                offerPrice,
+                Math.max(0, asInt(req.body.loyalty_points, 0)),
+                Math.max(1, asInt(req.body.persons_count, 1)),
+                req.body.is_active === undefined ? 1 : asBool(req.body.is_active),
+                asInt(req.body.sort_order, 0),
+            ]
+        );
+        const categories = await fetchTicketCatalog(true);
+        res.status(201).json({ success: true, message: 'Ticket type added', data: categories });
+    } catch (error) {
+        console.error('Add ticket type error:', error);
+        res.status(500).json({ success: false, message: 'Could not add ticket type' });
+    }
+});
+
+router.put('/admin/ticket-types/:id', requireAdmin, async (req, res) => {
+    try {
+        const id = asInt(req.params.id, 0);
+        const existing = await db.query('SELECT id FROM dx_ticket_types WHERE id = ?', [id]);
+        if (!existing.length) {
+            return res.status(404).json({ success: false, message: 'Ticket type not found' });
+        }
+        const categoryId = asInt(req.body.category_id, 0);
+        const label = String(req.body.label || '').trim().slice(0, 120);
+        if (!categoryId || !label) {
+            return res.status(400).json({ success: false, message: 'Category and ticket label are required' });
+        }
+        await db.query(
+            `UPDATE dx_ticket_types
+             SET category_id = ?, label = ?, description = ?, original_price = ?, offer_price = ?,
+                 loyalty_points = ?, persons_count = ?, is_active = ?, sort_order = ?
+             WHERE id = ?`,
+            [
+                categoryId,
+                label,
+                req.body.description ? String(req.body.description).trim().slice(0, 255) : null,
+                Math.max(0, asMoney(req.body.original_price)),
+                Math.max(0, asMoney(req.body.offer_price)),
+                Math.max(0, asInt(req.body.loyalty_points, 0)),
+                Math.max(1, asInt(req.body.persons_count, 1)),
+                req.body.is_active === undefined ? 1 : asBool(req.body.is_active),
+                asInt(req.body.sort_order, 0),
+                id,
+            ]
+        );
+        const categories = await fetchTicketCatalog(true);
+        res.json({ success: true, message: 'Ticket type updated', data: categories });
+    } catch (error) {
+        console.error('Update ticket type error:', error);
+        res.status(500).json({ success: false, message: 'Could not update ticket type' });
+    }
+});
+
+router.delete('/admin/ticket-types/:id', requireAdmin, async (req, res) => {
+    try {
+        const id = asInt(req.params.id, 0);
+        await db.query('DELETE FROM dx_ticket_types WHERE id = ?', [id]);
+        res.json({ success: true, message: 'Ticket type deleted' });
+    } catch (error) {
+        console.error('Delete ticket type error:', error);
+        res.status(500).json({ success: false, message: 'Could not delete ticket type' });
+    }
+});
+
+// Mobile bookings (admin view) -------------------------------------------------
+router.get('/admin/bookings', requireAdmin, async (req, res) => {
+    try {
+        const params = [];
+        const clauses = [`payment_status = 'paid'`, `status = 'confirmed'`];
+        const phone = normalizePhone(req.query.phone);
+        if (phone) {
+            clauses.push('user_phone = ?');
+            params.push(phone);
+        }
+        const q = String(req.query.q || '').trim();
+        if (q) {
+            clauses.push('(booking_code LIKE ? OR user_phone LIKE ? OR user_name LIKE ? OR category_name LIKE ?)');
+            params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+        }
+        const where = clauses.length ? clauses.join(' AND ') : '1 = 1';
+        const bookings = await loadBookingWithItems(where, params);
+        res.json({ success: true, data: bookings });
+    } catch (error) {
+        console.error('Admin mobile bookings error:', error);
+        res.status(500).json({ success: false, message: 'Could not load mobile bookings' });
     }
 });
 
