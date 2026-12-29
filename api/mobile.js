@@ -220,6 +220,352 @@ const verifyCashfreeSignature = ({ timestamp, rawBody, signature }) => {
 };
 
 // ---------------------------------------------------------------------------
+// Offer ticket coupon codes (offline-verifiable by the APOS desktop app).
+// ---------------------------------------------------------------------------
+const COUPON_SCOPES = ['all', 'spacewalk', 'dreamcube', 'arcade_package'];
+const COUPON_SCOPE_CODES = { all: 'A', spacewalk: 'S', dreamcube: 'D', arcade_package: 'P' };
+const COUPON_CODE_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const COUPON_TAG_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+// Keep this value in sync with APOS_APP appsettings (TicketCode:SigningKey) or
+// set TICKET_CODE_SECRET in the API environment and the matching APOS setting.
+const TICKET_CODE_SECRET = process.env.TICKET_CODE_SECRET || 'DXTC-V1-d41f8c2a9b7e4d63';
+const TICKET_CODE_MAX_DISCOUNT_PAISE = Math.pow(36, 5) - 1;
+
+const toBase36 = (value, length) => {
+    let n = Math.max(0, Math.floor(Number(value) || 0));
+    let out = '';
+    while (n > 0) {
+        out = COUPON_CODE_ALPHABET[n % 36] + out;
+        n = Math.floor(n / 36);
+    }
+    return out.padStart(length, '0').slice(-length);
+};
+
+const bytesToBase32 = (buffer, chars) => {
+    let bits = 0;
+    let value = 0;
+    let out = '';
+    for (const byte of buffer) {
+        value = (value << 8) | byte;
+        bits += 8;
+        while (bits >= 5 && out.length < chars) {
+            out += COUPON_TAG_ALPHABET[(value >>> (bits - 5)) & 31];
+            bits -= 5;
+            value &= (1 << bits) - 1;
+        }
+        if (out.length >= chars) break;
+    }
+    while (out.length < chars) {
+        out += 'A';
+    }
+    return out;
+};
+
+// Offer validity is stored as India wall-clock time; convert it to UTC epoch
+// minutes so the APOS app can verify it offline regardless of local timezone.
+const istDateTimeToEpochMinutes = (value) => {
+    if (!value) {
+        return null;
+    }
+    const text = String(value).trim();
+    const match = text.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+    if (match) {
+        const utcMs = Date.UTC(
+            Number(match[1]),
+            Number(match[2]) - 1,
+            Number(match[3]),
+            Number(match[4] || 0),
+            Number(match[5] || 0),
+            Number(match[6] || 0)
+        ) - (330 * 60 * 1000);
+        return Math.floor(utcMs / 60000);
+    }
+    const parsed = new Date(text);
+    return Number.isFinite(parsed.getTime()) ? Math.floor(parsed.getTime() / 60000) : null;
+};
+
+const normalizeDateTimeInput = (value) => {
+    if (value === null || value === undefined || String(value).trim() === '') {
+        return null;
+    }
+    const match = String(value).trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+    if (!match) {
+        return null;
+    }
+    return `${match[1]}-${match[2]}-${match[3]} ${match[4] || '00'}:${match[5] || '00'}:${match[6] || '00'}`;
+};
+
+const generateTicketCouponCode = ({ serial, scope, discountAmount, validFrom, validUntil }) => {
+    const scopeCode = COUPON_SCOPE_CODES[scope];
+    if (!scopeCode) {
+        throw new Error('Invalid coupon scope');
+    }
+    const discountPaise = Math.round(asMoney(discountAmount) * 100);
+    if (discountPaise <= 0 || discountPaise > TICKET_CODE_MAX_DISCOUNT_PAISE) {
+        throw new Error('Coupon discount is out of range');
+    }
+    const fromMin = validFrom === null || validFrom === undefined
+        ? Math.floor(Date.now() / 60000)
+        : Math.floor(Number(validFrom));
+    const untilMin = Math.floor(Number(validUntil));
+    if (!Number.isFinite(fromMin) || !Number.isFinite(untilMin) || untilMin <= fromMin) {
+        throw new Error('Coupon validity is invalid');
+    }
+    const payload = `DX1${scopeCode}${toBase36(serial, 6)}${toBase36(discountPaise, 5)}${toBase36(fromMin, 6)}${toBase36(untilMin, 6)}`;
+    const tag = crypto
+        .createHmac('sha256', TICKET_CODE_SECRET)
+        .update(payload)
+        .digest()
+        .subarray(0, 10);
+    return payload + bytesToBase32(tag, 16);
+};
+
+const formatCouponCode = (code) => {
+    if (!code) {
+        return null;
+    }
+    return String(code).replace(/(.{4})/g, '$1-').replace(/-$/, '');
+};
+
+const formatOfferValidity = (validFrom, validUntil) => {
+    const formatOne = (value) => {
+        if (!value) {
+            return null;
+        }
+        const match = String(value).match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (!match) {
+            return null;
+        }
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        return `${Number(match[3])} ${months[Number(match[2]) - 1] || ''} ${match[1]}`;
+    };
+    const from = formatOne(validFrom);
+    const until = formatOne(validUntil);
+    if (from && until) {
+        return `Valid ${from} - ${until}`;
+    }
+    if (until) {
+        return `Valid till ${until}`;
+    }
+    if (from) {
+        return `Valid from ${from}`;
+    }
+    return '';
+};
+
+const serializeOffer = (row) => ({
+    id: asInt(row.id, 0),
+    title: row.title,
+    details: row.details || null,
+    image_url: row.image_url || null,
+    offer_kind: row.offer_kind || 'promo',
+    coupon_scope: row.coupon_scope || 'all',
+    discount_amount: asMoney(row.discount_amount),
+    purchase_price: asMoney(row.purchase_price),
+    valid_from: row.valid_from || null,
+    valid_until: row.valid_until || null,
+    badge: row.badge || null,
+    sort_order: asInt(row.sort_order, 0),
+    is_active: asInt(row.is_active, 1),
+    validity_label: formatOfferValidity(row.valid_from, row.valid_until),
+    created_at: row.created_at,
+});
+
+const serializeTicketCoupon = (row) => ({
+    id: asInt(row.id, 0),
+    coupon_code: formatCouponCode(row.coupon_code),
+    offer_id: asInt(row.offer_id, 0),
+    offer_title: row.offer_title || 'Offer',
+    image_url: row.offer_image_url || null,
+    coupon_scope: row.coupon_scope || 'all',
+    discount_amount: asMoney(row.discount_amount),
+    purchase_price: asMoney(row.purchase_price),
+    valid_from: row.valid_from || null,
+    valid_until: row.valid_until || null,
+    payment_status: row.payment_status || 'unpaid',
+    status: row.status || 'pending',
+    paid_amount: asMoney(row.paid_amount),
+    paid_at: row.paid_at || null,
+    used_at: row.used_at || null,
+    created_at: row.created_at,
+    validity_label: formatOfferValidity(row.valid_from, row.valid_until),
+});
+
+const loadTicketCouponById = async (id, phone) => {
+    const rows = await db.query(
+        'SELECT * FROM dx_ticket_coupons WHERE id = ? AND user_phone = ?',
+        [id, phone]
+    );
+    return rows[0] || null;
+};
+
+const finalizeTicketCouponPaid = async (orderCode, { cfOrderId = null, cfPaymentId = null, paidAmount = null } = {}) => {
+    const conn = await db.getConnection();
+    let coupon = null;
+    try {
+        await conn.beginTransaction();
+        const [rows] = await conn.execute(
+            'SELECT * FROM dx_ticket_coupons WHERE order_code = ? FOR UPDATE',
+            [orderCode]
+        );
+        coupon = rows[0] || null;
+        if (!coupon) {
+            await conn.rollback();
+            return null;
+        }
+        if (coupon.payment_status === 'paid' && coupon.coupon_code) {
+            await conn.commit();
+            return coupon;
+        }
+
+        const amount = paidAmount === null || paidAmount === undefined || !Number.isFinite(Number(paidAmount))
+            ? asMoney(coupon.purchase_price)
+            : asMoney(paidAmount);
+        let validFrom = istDateTimeToEpochMinutes(coupon.valid_from);
+        const nowMinutes = Math.floor(Date.now() / 60000);
+        if (validFrom === null) {
+            validFrom = nowMinutes;
+        }
+        let validUntil = istDateTimeToEpochMinutes(coupon.valid_until);
+        if (validUntil === null || validUntil <= validFrom) {
+            validUntil = validFrom + (30 * 24 * 60);
+        }
+        const couponCode = generateTicketCouponCode({
+            serial: asInt(coupon.id, 0),
+            scope: coupon.coupon_scope || 'all',
+            discountAmount: coupon.discount_amount,
+            validFrom,
+            validUntil,
+        });
+
+        await conn.execute(
+            `UPDATE dx_ticket_coupons
+             SET coupon_code = ?,
+                 payment_status = 'paid',
+                 status = CASE WHEN status = 'used' THEN 'used' ELSE 'issued' END,
+                 paid_amount = ?,
+                 paid_at = NOW(),
+                 cf_order_id = COALESCE(?, cf_order_id),
+                 cf_payment_id = COALESCE(?, cf_payment_id)
+             WHERE id = ?`,
+            [couponCode, amount, cfOrderId, cfPaymentId, coupon.id]
+        );
+        await conn.commit();
+        return {
+            ...coupon,
+            coupon_code: couponCode,
+            payment_status: 'paid',
+            status: coupon.status === 'used' ? 'used' : 'issued',
+            paid_amount: amount,
+            cf_payment_id: cfPaymentId || coupon.cf_payment_id,
+        };
+    } catch (error) {
+        await conn.rollback().catch(() => {});
+        throw error;
+    } finally {
+        conn.release();
+    }
+};
+
+const markTicketCouponFailed = async (orderCode, { cfOrderId = null, cfPaymentId = null } = {}) => {
+    const rows = await db.query(
+        'SELECT id, payment_status FROM dx_ticket_coupons WHERE order_code = ?',
+        [orderCode]
+    );
+    if (!rows.length) {
+        return false;
+    }
+    await db.query(
+        `UPDATE dx_ticket_coupons
+         SET payment_status = 'failed',
+             status = 'failed',
+             cf_order_id = COALESCE(?, cf_order_id),
+             cf_payment_id = COALESCE(?, cf_payment_id)
+         WHERE order_code = ? AND payment_status = 'unpaid'`,
+        [cfOrderId, cfPaymentId, orderCode]
+    );
+    return true;
+};
+
+const reconcileTicketCouponPayment = async (coupon) => {
+    if (!coupon || coupon.payment_status === 'paid' || !cashfreeConfigured || !coupon.order_code) {
+        return;
+    }
+    try {
+        const cfOrder = await fetchCashfreeOrder(coupon.order_code);
+        if (cfOrder.order_status === 'PAID') {
+            await finalizeTicketCouponPaid(coupon.order_code, {
+                cfOrderId: cfOrder.cf_order_id || null,
+                paidAmount: cfOrder.order_amount ?? coupon.purchase_price,
+            });
+        } else if (['EXPIRED', 'TERMINATED'].includes(cfOrder.order_status) && coupon.payment_status === 'unpaid') {
+            await markTicketCouponFailed(coupon.order_code, {
+                cfOrderId: cfOrder.cf_order_id || null,
+            });
+        }
+    } catch (error) {
+        if (error.status !== 404) {
+            console.error('Cashfree coupon status error:', error.message);
+        }
+    }
+};
+
+const normalizeOfferPayload = (body, existing = null) => {
+    const pick = (key, fallback) => (body[key] !== undefined ? body[key] : fallback);
+    const title = String(pick('title', existing ? existing.title : '') || '').trim().slice(0, 200);
+    if (!title) {
+        return { error: 'Title is required' };
+    }
+    const offerKindRaw = String(pick('offer_kind', existing ? existing.offer_kind : 'promo') || 'promo').trim().toLowerCase();
+    const offerKind = offerKindRaw === 'coupon' ? 'coupon' : 'promo';
+    const scopeRaw = String(pick('coupon_scope', existing ? existing.coupon_scope : 'all') || 'all').trim().toLowerCase();
+    const couponScope = COUPON_SCOPES.includes(scopeRaw) ? scopeRaw : 'all';
+    const discountAmount = Math.max(0, asMoney(pick('discount_amount', existing ? existing.discount_amount : 0)));
+    const purchasePrice = Math.max(0, asMoney(pick('purchase_price', existing ? existing.purchase_price : 0)));
+    const validFrom = normalizeDateTimeInput(pick('valid_from', existing ? existing.valid_from : null));
+    const validUntil = normalizeDateTimeInput(pick('valid_until', existing ? existing.valid_until : null));
+    const badge = pick('badge', existing ? existing.badge : null);
+    const sortOrder = asInt(pick('sort_order', existing ? existing.sort_order : 0), 0);
+    const imageUrl = pick('image_url', existing ? existing.image_url : '');
+    const details = pick('details', existing ? existing.details : null);
+    const isActive = pick('is_active', existing ? existing.is_active : 1);
+
+    if (offerKind === 'coupon') {
+        if (discountAmount <= 0) {
+            return { error: 'Discount amount is required for a ticket coupon offer' };
+        }
+        if (Math.round(discountAmount * 100) > TICKET_CODE_MAX_DISCOUNT_PAISE) {
+            return { error: 'Discount amount is too large' };
+        }
+        if (!validUntil) {
+            return { error: 'Validity end date is required for a ticket coupon offer' };
+        }
+        const fromMin = istDateTimeToEpochMinutes(validFrom || validUntil);
+        const untilMin = istDateTimeToEpochMinutes(validUntil);
+        if (!Number.isFinite(untilMin) || (validFrom && !Number.isFinite(fromMin)) || untilMin <= (istDateTimeToEpochMinutes(validFrom) ?? Date.now() / 60000 - 1)) {
+            return { error: 'Validity end must be after the start' };
+        }
+    }
+
+    return {
+        values: {
+            title,
+            details: details ? String(details) : null,
+            image_url: imageUrl ? String(imageUrl).slice(0, 500) : '',
+            offer_kind: offerKind,
+            coupon_scope: couponScope,
+            discount_amount: discountAmount,
+            purchase_price: purchasePrice,
+            valid_from: validFrom,
+            valid_until: validUntil,
+            badge: badge ? String(badge).trim().slice(0, 60) : null,
+            sort_order: sortOrder,
+            is_active: asBool(isActive),
+        },
+    };
+};
+
+// ---------------------------------------------------------------------------
 // Dynamic tickets, loyalty points and ticket bookings.
 // ---------------------------------------------------------------------------
 
@@ -778,15 +1124,215 @@ router.get('/banners', async (req, res) => {
 router.get('/offers', async (req, res) => {
     try {
         const rows = await db.query(
-            `SELECT id, title, details, image_url, created_at
+            `SELECT *
              FROM dx_offers
              WHERE is_active = 1
-             ORDER BY id DESC`
+             ORDER BY sort_order ASC, id DESC`
         );
-        res.json({ success: true, data: rows });
+        res.json({ success: true, data: rows.map(serializeOffer) });
     } catch (error) {
         console.error('Mobile offers error:', error);
         res.status(500).json({ success: false, message: 'Could not load offers' });
+    }
+});
+
+// @route   POST /api/mobile/offers/:id/checkout
+// @desc    Buy a ticket coupon offer via Cashfree; issues a unique offline-verifiable code after payment.
+router.post('/offers/:id/checkout', async (req, res) => {
+    try {
+        const phone = normalizePhone(req.body.phone);
+        if (!phone) {
+            return res.status(400).json({ success: false, message: 'A valid phone number is required' });
+        }
+        const offerId = asInt(req.params.id, 0);
+        if (offerId <= 0) {
+            return res.status(400).json({ success: false, message: 'Offer not found' });
+        }
+        const offerRows = await db.query(
+            'SELECT * FROM dx_offers WHERE id = ? AND is_active = 1',
+            [offerId]
+        );
+        if (!offerRows.length) {
+            return res.status(404).json({ success: false, message: 'This offer is no longer available' });
+        }
+        const offer = offerRows[0];
+        if ((offer.offer_kind || 'promo') !== 'coupon') {
+            return res.status(400).json({ success: false, message: 'This offer is not a ticket coupon offer' });
+        }
+        const discountAmount = asMoney(offer.discount_amount);
+        if (discountAmount <= 0) {
+            return res.status(400).json({ success: false, message: 'This offer is not available right now' });
+        }
+        const nowMinutes = Math.floor(Date.now() / 60000);
+        const validFromMin = istDateTimeToEpochMinutes(offer.valid_from);
+        const validUntilMin = istDateTimeToEpochMinutes(offer.valid_until);
+        if (validUntilMin === null) {
+            return res.status(409).json({ success: false, message: 'This offer has not been configured with a validity date' });
+        }
+        if (validFromMin !== null && nowMinutes < validFromMin) {
+            return res.status(400).json({ success: false, message: 'This offer is not active yet' });
+        }
+        if (nowMinutes > validUntilMin) {
+            return res.status(400).json({ success: false, message: 'This offer has expired' });
+        }
+
+        const purchasePrice = Math.max(0, asMoney(offer.purchase_price));
+        if (purchasePrice > 0 && !cashfreeConfigured) {
+            return res.status(503).json({ success: false, message: 'Online payments are not available right now' });
+        }
+
+        const name = req.body.name
+            ? String(req.body.name).trim().slice(0, 150)
+            : (await ensureMobileUser(phone, null, { touchLogin: false })).user.name;
+        await ensureMobileUser(phone, name || null, { touchLogin: false });
+
+        const scope = COUPON_SCOPES.includes(String(offer.coupon_scope || '').toLowerCase())
+            ? String(offer.coupon_scope).toLowerCase()
+            : 'all';
+        const orderCode = purchasePrice > 0
+            ? `DXC${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(3).toString('hex').toUpperCase()}`
+            : null;
+
+        const conn = await db.getConnection();
+        let couponId;
+        try {
+            await conn.beginTransaction();
+            const [header] = await conn.execute(
+                `INSERT INTO dx_ticket_coupons
+                    (offer_id, offer_title, offer_image_url, user_phone, user_name, coupon_scope,
+                     discount_amount, purchase_price, valid_from, valid_until, order_code,
+                     payment_status, status, paid_amount, paid_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${purchasePrice > 0 ? 'NULL' : 'NOW()'})`,
+                [
+                    offer.id,
+                    offer.title,
+                    offer.image_url || null,
+                    phone,
+                    name || null,
+                    scope,
+                    discountAmount,
+                    purchasePrice,
+                    offer.valid_from || null,
+                    offer.valid_until || null,
+                    orderCode,
+                    purchasePrice > 0 ? 'unpaid' : 'paid',
+                    purchasePrice > 0 ? 'pending' : 'issued',
+                    0,
+                ]
+            );
+            couponId = header.insertId;
+            if (purchasePrice <= 0) {
+                const code = generateTicketCouponCode({
+                    serial: couponId,
+                    scope,
+                    discountAmount,
+                    validFrom: validFromMin === null ? nowMinutes : validFromMin,
+                    validUntil: validUntilMin,
+                });
+                await conn.execute(
+                    'UPDATE dx_ticket_coupons SET coupon_code = ? WHERE id = ?',
+                    [code, couponId]
+                );
+            }
+            await conn.commit();
+        } catch (error) {
+            await conn.rollback().catch(() => {});
+            throw error;
+        } finally {
+            conn.release();
+        }
+
+        if (purchasePrice <= 0) {
+            const rows = await db.query('SELECT * FROM dx_ticket_coupons WHERE id = ?', [couponId]);
+            return res.status(201).json({
+                success: true,
+                data: {
+                    ...serializeTicketCoupon(rows[0]),
+                    payment_session_id: null,
+                    cashfree_env: null,
+                },
+            });
+        }
+
+        let payment;
+        try {
+            payment = await ensureCashfreePayment({
+                orderCode,
+                amount: purchasePrice,
+                phone,
+                name,
+            });
+        } catch (error) {
+            console.error('Cashfree coupon create error:', error.message);
+            await markTicketCouponFailed(orderCode);
+            const status = error.status === 409 ? 409 : 502;
+            return res.status(status).json({
+                success: false,
+                message: status === 409 ? error.message : 'Could not start the online payment',
+            });
+        }
+
+        await db.query(
+            `UPDATE dx_ticket_coupons
+             SET cf_payment_session = ?, cf_order_id = COALESCE(?, cf_order_id)
+             WHERE id = ?`,
+            [payment.sessionId, payment.cfOrderId, couponId]
+        );
+        const rows = await db.query('SELECT * FROM dx_ticket_coupons WHERE id = ?', [couponId]);
+        res.status(201).json({
+            success: true,
+            data: {
+                ...serializeTicketCoupon(rows[0]),
+                payment_session_id: payment.sessionId,
+                cashfree_env: CASHFREE_SESSION_ENV,
+            },
+        });
+    } catch (error) {
+        console.error('Coupon offer checkout error:', error);
+        res.status(500).json({ success: false, message: 'Could not start the offer payment' });
+    }
+});
+
+// @route   GET /api/mobile/offers/coupons?phone=
+// @desc    Ticket coupon codes purchased by a mobile user
+router.get('/offers/coupons', async (req, res) => {
+    try {
+        const phone = normalizePhone(req.query.phone);
+        if (!phone) {
+            return res.status(400).json({ success: false, message: 'A valid phone number is required' });
+        }
+        const rows = await db.query(
+            `SELECT * FROM dx_ticket_coupons
+             WHERE user_phone = ? AND payment_status = 'paid' AND coupon_code IS NOT NULL
+             ORDER BY id DESC`,
+            [phone]
+        );
+        res.json({ success: true, data: rows.map(serializeTicketCoupon) });
+    } catch (error) {
+        console.error('Mobile coupons error:', error);
+        res.status(500).json({ success: false, message: 'Could not load coupon codes' });
+    }
+});
+
+// @route   GET /api/mobile/offers/coupons/:id/payment?phone=
+// @desc    Payment status for a ticket coupon purchase (reconciles with Cashfree on demand)
+router.get('/offers/coupons/:id/payment', async (req, res) => {
+    try {
+        const phone = normalizePhone(req.query.phone);
+        const id = asInt(req.params.id, 0);
+        if (!phone || id <= 0) {
+            return res.status(400).json({ success: false, message: 'A valid phone number is required' });
+        }
+        let coupon = await loadTicketCouponById(id, phone);
+        if (!coupon) {
+            return res.status(404).json({ success: false, message: 'Coupon purchase not found' });
+        }
+        await reconcileTicketCouponPayment(coupon);
+        coupon = await loadTicketCouponById(id, phone);
+        res.json({ success: true, data: serializeTicketCoupon(coupon) });
+    } catch (error) {
+        console.error('Mobile coupon payment status error:', error);
+        res.status(500).json({ success: false, message: 'Could not load payment status' });
     }
 });
 
@@ -1528,7 +2074,14 @@ router.post('/payments/webhook', async (req, res) => {
                 cfPaymentId: payment.cf_payment_id || null,
                 paidAmount: payment.payment_amount ?? order.order_amount,
             });
-            if (!booking) {
+            const coupon = booking
+                ? null
+                : await finalizeTicketCouponPaid(orderCode, {
+                    cfOrderId: order.cf_order_id || null,
+                    cfPaymentId: payment.cf_payment_id || null,
+                    paidAmount: payment.payment_amount ?? order.order_amount,
+                });
+            if (!booking && !coupon) {
                 await db.query(
                     `UPDATE dx_orders
                      SET payment_status = 'paid',
@@ -1550,7 +2103,13 @@ router.post('/payments/webhook', async (req, res) => {
                 cfOrderId: order.cf_order_id || null,
                 cfPaymentId: payment.cf_payment_id || null,
             });
-            if (!bookingFailed) {
+            const couponFailed = bookingFailed
+                ? false
+                : await markTicketCouponFailed(orderCode, {
+                    cfOrderId: order.cf_order_id || null,
+                    cfPaymentId: payment.cf_payment_id || null,
+                });
+            if (!bookingFailed && !couponFailed) {
                 await db.query(
                     `UPDATE dx_orders
                      SET payment_status = 'failed',
@@ -2048,18 +2607,19 @@ router.get('/admin/offers', requireAdmin, async (req, res) => {
 
 router.post('/admin/offers', requireAdmin, async (req, res) => {
     try {
-        const { title, details, image_url } = req.body;
-        if (!title || !image_url) {
-            return res.status(400).json({ success: false, message: 'Title and image are required' });
+        const parsed = normalizeOfferPayload(req.body || {});
+        if (parsed.error) {
+            return res.status(400).json({ success: false, message: parsed.error });
         }
+        const v = parsed.values;
         const header = await db.query(
-            `INSERT INTO dx_offers (title, details, image_url, is_active)
-             VALUES (?, ?, ?, ?)`,
+            `INSERT INTO dx_offers
+                (title, details, image_url, offer_kind, coupon_scope, discount_amount, purchase_price,
+                 valid_from, valid_until, badge, sort_order, is_active)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
-                String(title).trim().slice(0, 200),
-                details ? String(details) : null,
-                String(image_url).slice(0, 500),
-                req.body.is_active === undefined ? 1 : asBool(req.body.is_active),
+                v.title, v.details, v.image_url, v.offer_kind, v.coupon_scope, v.discount_amount,
+                v.purchase_price, v.valid_from, v.valid_until, v.badge, v.sort_order, v.is_active,
             ]
         );
         const [row] = await db.query('SELECT * FROM dx_offers WHERE id = ?', [header.insertId]);
@@ -2073,7 +2633,7 @@ router.post('/admin/offers', requireAdmin, async (req, res) => {
                 id: row.id,
             });
         }
-        res.status(201).json({ success: true, data: row, message: 'Offer created' });
+        res.status(201).json({ success: true, data: serializeOffer(row), message: 'Offer created' });
     } catch (error) {
         console.error('Create offer error:', error);
         res.status(500).json({ success: false, message: 'Could not create offer' });
@@ -2083,23 +2643,28 @@ router.post('/admin/offers', requireAdmin, async (req, res) => {
 router.put('/admin/offers/:id', requireAdmin, async (req, res) => {
     try {
         const { id } = req.params;
-        const existing = await db.query('SELECT id FROM dx_offers WHERE id = ?', [id]);
-        if (!existing.length) {
+        const existingRows = await db.query('SELECT * FROM dx_offers WHERE id = ?', [id]);
+        if (!existingRows.length) {
             return res.status(404).json({ success: false, message: 'Offer not found' });
         }
-        const { title, details, image_url } = req.body;
+        const parsed = normalizeOfferPayload(req.body || {}, existingRows[0]);
+        if (parsed.error) {
+            return res.status(400).json({ success: false, message: parsed.error });
+        }
+        const v = parsed.values;
         await db.query(
-            `UPDATE dx_offers SET title = ?, details = ?, image_url = ?, is_active = ? WHERE id = ?`,
+            `UPDATE dx_offers
+             SET title = ?, details = ?, image_url = ?, offer_kind = ?, coupon_scope = ?,
+                 discount_amount = ?, purchase_price = ?, valid_from = ?, valid_until = ?,
+                 badge = ?, sort_order = ?, is_active = ?
+             WHERE id = ?`,
             [
-                String(title || '').trim().slice(0, 200) || null,
-                details ? String(details) : null,
-                image_url ? String(image_url).slice(0, 500) : null,
-                req.body.is_active === undefined ? 1 : asBool(req.body.is_active),
-                id,
+                v.title, v.details, v.image_url, v.offer_kind, v.coupon_scope, v.discount_amount,
+                v.purchase_price, v.valid_from, v.valid_until, v.badge, v.sort_order, v.is_active, id,
             ]
         );
         const [row] = await db.query('SELECT * FROM dx_offers WHERE id = ?', [id]);
-        res.json({ success: true, data: row, message: 'Offer updated' });
+        res.json({ success: true, data: serializeOffer(row), message: 'Offer updated' });
     } catch (error) {
         console.error('Update offer error:', error);
         res.status(500).json({ success: false, message: 'Could not update offer' });
