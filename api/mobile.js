@@ -346,9 +346,23 @@ const normalizeTicketType = (row) => ({
     sort_order: asInt(row.sort_order, 0),
 });
 
+const formatUpsellCta = (partnerName, discount, customLabel) => {
+    const custom = String(customLabel || '').trim().slice(0, 150);
+    if (custom) {
+        return custom;
+    }
+    const name = String(partnerName || 'ADD-ON').toUpperCase();
+    if (discount > 0) {
+        const amount = discount % 1 === 0 ? String(discount) : discount.toFixed(2);
+        return `ADD ${name} AT ₹${amount} OFF`;
+    }
+    return `ADD ${name}`;
+};
+
 const fetchTicketCatalog = async (includeInactive = false) => {
     let categorySql = `SELECT id, slug, name, tagline, description, image_url, cta_label,
-                              is_active, sort_order
+                              is_active, sort_order, upsell_enabled, upsell_ticket_type_id,
+                              upsell_discount, upsell_label
                        FROM dx_ticket_categories`;
     if (!includeInactive) {
         categorySql += ' WHERE is_active = 1';
@@ -375,18 +389,79 @@ const fetchTicketCatalog = async (includeInactive = false) => {
             grouped.get(row.category_id).push(normalizeTicketType(row));
         });
     }
-    return categories.map((category) => ({
-        id: asInt(category.id, 0),
-        slug: category.slug,
-        name: category.name,
-        tagline: category.tagline || null,
-        description: category.description || null,
-        image_url: category.image_url || null,
-        cta_label: category.cta_label || null,
-        is_active: asInt(category.is_active, 1),
-        sort_order: asInt(category.sort_order, 0),
-        ticket_types: grouped.get(category.id) || [],
-    }));
+
+    const upsellTypeIds = [
+        ...new Set(
+            categories
+                .filter((category) => asInt(category.upsell_enabled, 0) === 1 && asInt(category.upsell_ticket_type_id, 0) > 0)
+                .map((category) => asInt(category.upsell_ticket_type_id, 0))
+        ),
+    ];
+    const upsellTypeMap = new Map();
+    if (upsellTypeIds.length) {
+        const placeholders = upsellTypeIds.map(() => '?').join(',');
+        const rows = await db.query(
+            `SELECT t.id, t.category_id, t.label, t.description, t.original_price, t.offer_price,
+                    t.loyalty_points, t.persons_count, t.is_active AS type_active,
+                    pc.slug AS partner_slug, pc.name AS partner_name, pc.image_url AS partner_image,
+                    pc.is_active AS partner_active
+             FROM dx_ticket_types t
+             JOIN dx_ticket_categories pc ON pc.id = t.category_id
+             WHERE t.id IN (${placeholders})`,
+            upsellTypeIds
+        );
+        rows.forEach((row) => upsellTypeMap.set(asInt(row.id, 0), row));
+    }
+
+    return categories.map((category) => {
+        const categoryId = asInt(category.id, 0);
+        const upsellEnabled = asInt(category.upsell_enabled, 0) === 1;
+        const upsellTypeId = asInt(category.upsell_ticket_type_id, 0);
+        const upsellRow = upsellEnabled && upsellTypeId > 0 ? upsellTypeMap.get(upsellTypeId) : null;
+        let upsell = null;
+        if (
+            upsellRow &&
+            asInt(upsellRow.type_active, 1) === 1 &&
+            asInt(upsellRow.partner_active, 1) === 1 &&
+            asInt(upsellRow.category_id, 0) !== categoryId
+        ) {
+            const regularPrice = asMoney(upsellRow.offer_price);
+            const upsellDiscount = Math.min(regularPrice, Math.max(0, asMoney(category.upsell_discount)));
+            upsell = {
+                ticket_type_id: asInt(upsellRow.id, 0),
+                category_id: asInt(upsellRow.category_id, 0),
+                category_slug: upsellRow.partner_slug,
+                category_name: upsellRow.partner_name,
+                category_image: upsellRow.partner_image || null,
+                ticket_label: upsellRow.label,
+                ticket_description: upsellRow.description || null,
+                original_price: asMoney(upsellRow.original_price),
+                regular_price: regularPrice,
+                final_price: asMoney(regularPrice - upsellDiscount),
+                discount: upsellDiscount,
+                loyalty_points: Math.max(0, asInt(upsellRow.loyalty_points, 0)),
+                persons_count: Math.max(1, asInt(upsellRow.persons_count, 1)),
+                cta_label: formatUpsellCta(upsellRow.partner_name, upsellDiscount, category.upsell_label),
+            };
+        }
+        return {
+            id: categoryId,
+            slug: category.slug,
+            name: category.name,
+            tagline: category.tagline || null,
+            description: category.description || null,
+            image_url: category.image_url || null,
+            cta_label: category.cta_label || null,
+            is_active: asInt(category.is_active, 1),
+            sort_order: asInt(category.sort_order, 0),
+            upsell_enabled: upsellEnabled ? 1 : 0,
+            upsell_ticket_type_id: upsellTypeId > 0 ? upsellTypeId : null,
+            upsell_discount: asMoney(category.upsell_discount),
+            upsell_label: category.upsell_label || null,
+            upsell,
+            ticket_types: grouped.get(category.id) || [],
+        };
+    });
 };
 
 const fetchBookingItems = async (bookingIds) => {
@@ -795,7 +870,8 @@ router.post('/bookings/checkout', async (req, res) => {
         }
 
         const categoryRows = await db.query(
-            `SELECT id, slug, name, tagline, description, image_url, cta_label
+            `SELECT id, slug, name, tagline, description, image_url, cta_label,
+                    upsell_enabled, upsell_ticket_type_id, upsell_discount, upsell_label
              FROM dx_ticket_categories
              WHERE id = ? AND is_active = 1`,
             [categoryId]
@@ -847,6 +923,44 @@ router.post('/bookings/checkout', async (req, res) => {
         });
         if (!lines.length || subtotal <= 0) {
             return res.status(400).json({ success: false, message: 'No valid tickets selected' });
+        }
+
+        if (req.body.include_upsell === true) {
+            const upsellTypeId = asInt(category.upsell_ticket_type_id, 0);
+            const upsellEnabled = asInt(category.upsell_enabled, 0) === 1;
+            if (!upsellEnabled || upsellTypeId <= 0) {
+                return res.status(400).json({ success: false, message: 'The add-on offer is not available' });
+            }
+            const upsellRows = await db.query(
+                `SELECT t.id, t.category_id, t.label, t.original_price, t.offer_price,
+                        t.loyalty_points, t.persons_count, pc.name AS partner_name
+                 FROM dx_ticket_types t
+                 JOIN dx_ticket_categories pc ON pc.id = t.category_id
+                 WHERE t.id = ? AND t.is_active = 1 AND pc.is_active = 1 AND t.category_id <> ?`,
+                [upsellTypeId, categoryId]
+            );
+            if (!upsellRows.length) {
+                return res.status(400).json({ success: false, message: 'The add-on offer is no longer available' });
+            }
+            const upsellRow = upsellRows[0];
+            const regularPrice = asMoney(upsellRow.offer_price);
+            const upsellDiscount = Math.min(regularPrice, Math.max(0, asMoney(category.upsell_discount)));
+            const finalPrice = asMoney(regularPrice - upsellDiscount);
+            const unitPoints = Math.max(0, asInt(upsellRow.loyalty_points, 0));
+            const persons = Math.max(1, asInt(upsellRow.persons_count, 1));
+            subtotal = asMoney(subtotal + finalPrice);
+            pointsEarned += unitPoints;
+            ticketCount += persons;
+            lines.push({
+                ticket_type_id: asInt(upsellRow.id, 0),
+                label: `${upsellRow.partner_name} • ${upsellRow.label} (Add-on)`.slice(0, 120),
+                original_price: asMoney(upsellRow.original_price),
+                offer_price: finalPrice,
+                loyalty_points: unitPoints,
+                quantity: 1,
+                line_total: finalPrice,
+                points_total: unitPoints,
+            });
         }
 
         const dateLabel = String(req.body.date_label || '').trim().slice(0, 60);
@@ -1577,10 +1691,24 @@ router.post('/admin/ticket-categories', requireAdmin, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Category name is required' });
         }
         const slug = slugify(req.body.slug || name);
+        const upsellEnabled = asBool(req.body.upsell_enabled);
+        const upsellTypeId = asInt(req.body.upsell_ticket_type_id, 0);
+        const upsellDiscount = Math.max(0, asMoney(req.body.upsell_discount));
+        const upsellLabel = req.body.upsell_label ? String(req.body.upsell_label).trim().slice(0, 150) : null;
+        if (upsellEnabled) {
+            if (upsellTypeId <= 0) {
+                return res.status(400).json({ success: false, message: 'Select an add-on ticket tier for the upsell' });
+            }
+            const upsellType = await db.query('SELECT id FROM dx_ticket_types WHERE id = ?', [upsellTypeId]);
+            if (!upsellType.length) {
+                return res.status(400).json({ success: false, message: 'Selected add-on ticket tier was not found' });
+            }
+        }
         await db.query(
             `INSERT INTO dx_ticket_categories
-                (slug, name, tagline, description, image_url, cta_label, is_active, sort_order)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                (slug, name, tagline, description, image_url, cta_label, is_active, sort_order,
+                 upsell_enabled, upsell_ticket_type_id, upsell_discount, upsell_label)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
                 slug,
                 name,
@@ -1590,6 +1718,10 @@ router.post('/admin/ticket-categories', requireAdmin, async (req, res) => {
                 req.body.cta_label ? String(req.body.cta_label).trim().slice(0, 80) : null,
                 req.body.is_active === undefined ? 1 : asBool(req.body.is_active),
                 asInt(req.body.sort_order, 0),
+                upsellEnabled,
+                upsellTypeId > 0 ? upsellTypeId : null,
+                upsellDiscount,
+                upsellLabel,
             ]
         );
         const categories = await fetchTicketCatalog(true);
@@ -1607,19 +1739,55 @@ router.post('/admin/ticket-categories', requireAdmin, async (req, res) => {
 router.put('/admin/ticket-categories/:id', requireAdmin, async (req, res) => {
     try {
         const id = asInt(req.params.id, 0);
-        const existing = await db.query('SELECT id, slug FROM dx_ticket_categories WHERE id = ?', [id]);
+        const existing = await db.query(
+            `SELECT id, slug, is_active, upsell_enabled, upsell_ticket_type_id, upsell_discount, upsell_label
+             FROM dx_ticket_categories WHERE id = ?`,
+            [id]
+        );
         if (!existing.length) {
             return res.status(404).json({ success: false, message: 'Ticket category not found' });
         }
+        const current = existing[0];
         const name = String(req.body.name || '').trim().slice(0, 150);
         if (!name) {
             return res.status(400).json({ success: false, message: 'Category name is required' });
         }
         const slug = slugify(req.body.slug || name);
+        const upsellEnabled = req.body.upsell_enabled === undefined
+            ? asInt(current.upsell_enabled, 0)
+            : asBool(req.body.upsell_enabled);
+        const upsellTypeId = req.body.upsell_ticket_type_id === undefined
+            ? asInt(current.upsell_ticket_type_id, 0)
+            : asInt(req.body.upsell_ticket_type_id, 0);
+        const upsellDiscount = req.body.upsell_discount === undefined
+            ? Math.max(0, asMoney(current.upsell_discount))
+            : Math.max(0, asMoney(req.body.upsell_discount));
+        const upsellLabel = req.body.upsell_label === undefined
+            ? (current.upsell_label || null)
+            : (req.body.upsell_label ? String(req.body.upsell_label).trim().slice(0, 150) : null);
+        if (upsellEnabled) {
+            if (upsellTypeId <= 0) {
+                return res.status(400).json({ success: false, message: 'Select an add-on ticket tier for the upsell' });
+            }
+            const upsellType = await db.query(
+                'SELECT id, category_id FROM dx_ticket_types WHERE id = ?',
+                [upsellTypeId]
+            );
+            if (!upsellType.length) {
+                return res.status(400).json({ success: false, message: 'Selected add-on ticket tier was not found' });
+            }
+            if (asInt(upsellType[0].category_id, 0) === id) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Upsell add-on must be a different ticket category from this category',
+                });
+            }
+        }
         await db.query(
             `UPDATE dx_ticket_categories
              SET slug = ?, name = ?, tagline = ?, description = ?, image_url = ?,
-                 cta_label = ?, is_active = ?, sort_order = ?
+                 cta_label = ?, is_active = ?, sort_order = ?,
+                 upsell_enabled = ?, upsell_ticket_type_id = ?, upsell_discount = ?, upsell_label = ?
              WHERE id = ?`,
             [
                 slug,
@@ -1628,8 +1796,12 @@ router.put('/admin/ticket-categories/:id', requireAdmin, async (req, res) => {
                 req.body.description ? String(req.body.description).trim() : null,
                 req.body.image_url ? String(req.body.image_url).trim().slice(0, 500) : null,
                 req.body.cta_label ? String(req.body.cta_label).trim().slice(0, 80) : null,
-                req.body.is_active === undefined ? 1 : asBool(req.body.is_active),
+                req.body.is_active === undefined ? asInt(current.is_active, 1) : asBool(req.body.is_active),
                 asInt(req.body.sort_order, 0),
+                upsellEnabled,
+                upsellTypeId > 0 ? upsellTypeId : null,
+                upsellDiscount,
+                upsellLabel,
                 id,
             ]
         );
@@ -1648,6 +1820,12 @@ router.put('/admin/ticket-categories/:id', requireAdmin, async (req, res) => {
 router.delete('/admin/ticket-categories/:id', requireAdmin, async (req, res) => {
     try {
         const id = asInt(req.params.id, 0);
+        await db.query(
+            `UPDATE dx_ticket_categories
+             SET upsell_enabled = 0, upsell_ticket_type_id = NULL, upsell_discount = 0, upsell_label = NULL
+             WHERE upsell_ticket_type_id IN (SELECT id FROM dx_ticket_types WHERE category_id = ?)`,
+            [id]
+        );
         await db.query('DELETE FROM dx_ticket_categories WHERE id = ?', [id]);
         res.json({ success: true, message: 'Ticket category deleted' });
     } catch (error) {
@@ -1724,6 +1902,12 @@ router.put('/admin/ticket-types/:id', requireAdmin, async (req, res) => {
                 id,
             ]
         );
+        await db.query(
+            `UPDATE dx_ticket_categories
+             SET upsell_enabled = 0, upsell_ticket_type_id = NULL, upsell_discount = 0, upsell_label = NULL
+             WHERE upsell_ticket_type_id = ? AND id = ?`,
+            [id, categoryId]
+        );
         const categories = await fetchTicketCatalog(true);
         res.json({ success: true, message: 'Ticket type updated', data: categories });
     } catch (error) {
@@ -1735,6 +1919,12 @@ router.put('/admin/ticket-types/:id', requireAdmin, async (req, res) => {
 router.delete('/admin/ticket-types/:id', requireAdmin, async (req, res) => {
     try {
         const id = asInt(req.params.id, 0);
+        await db.query(
+            `UPDATE dx_ticket_categories
+             SET upsell_enabled = 0, upsell_ticket_type_id = NULL, upsell_discount = 0, upsell_label = NULL
+             WHERE upsell_ticket_type_id = ?`,
+            [id]
+        );
         await db.query('DELETE FROM dx_ticket_types WHERE id = ?', [id]);
         res.json({ success: true, message: 'Ticket type deleted' });
     } catch (error) {
