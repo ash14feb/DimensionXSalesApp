@@ -399,6 +399,53 @@ const loadTicketCouponById = async (id, phone) => {
     return rows[0] || null;
 };
 
+let ticketCouponTableReady = false;
+const ensureTicketCouponTable = async () => {
+    if (ticketCouponTableReady) {
+        return;
+    }
+    try {
+        await db.query(
+            `CREATE TABLE IF NOT EXISTS dx_ticket_coupons (
+                id INT NOT NULL AUTO_INCREMENT,
+                coupon_code VARCHAR(80) DEFAULT NULL,
+                offer_id INT NOT NULL,
+                offer_title VARCHAR(200) NOT NULL,
+                offer_image_url VARCHAR(500) DEFAULT NULL,
+                user_phone VARCHAR(20) NOT NULL,
+                user_name VARCHAR(150) DEFAULT NULL,
+                coupon_scope VARCHAR(30) NOT NULL DEFAULT 'all',
+                discount_amount DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+                purchase_price DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+                valid_from DATETIME DEFAULT NULL,
+                valid_until DATETIME DEFAULT NULL,
+                order_code VARCHAR(80) DEFAULT NULL,
+                cf_payment_session VARCHAR(500) DEFAULT NULL,
+                cf_order_id VARCHAR(100) DEFAULT NULL,
+                cf_payment_id VARCHAR(100) DEFAULT NULL,
+                payment_status VARCHAR(20) NOT NULL DEFAULT 'unpaid',
+                status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                paid_amount DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+                paid_at DATETIME DEFAULT NULL,
+                used_at DATETIME DEFAULT NULL,
+                used_by VARCHAR(100) DEFAULT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY uniq_coupon_code (coupon_code),
+                UNIQUE KEY uniq_coupon_order (order_code),
+                KEY idx_coupon_phone (user_phone),
+                KEY idx_coupon_offer (offer_id),
+                KEY idx_coupon_status (status)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+        );
+        ticketCouponTableReady = true;
+    } catch (error) {
+        // Best-effort only; existing tables keep working even if DDL is restricted.
+        console.error('Ticket coupon table ensure warning:', error.message);
+    }
+};
+
 const finalizeTicketCouponPaid = async (orderCode, { cfOrderId = null, cfPaymentId = null, paidAmount = null } = {}) => {
     const conn = await db.getConnection();
     let coupon = null;
@@ -1163,9 +1210,11 @@ router.post('/offers/:id/checkout', async (req, res) => {
         if (discountAmount <= 0) {
             return res.status(400).json({ success: false, message: 'This offer is not available right now' });
         }
+        const validFromValue = normalizeDateTimeInput(offer.valid_from);
+        const validUntilValue = normalizeDateTimeInput(offer.valid_until);
         const nowMinutes = Math.floor(Date.now() / 60000);
-        const validFromMin = istDateTimeToEpochMinutes(offer.valid_from);
-        const validUntilMin = istDateTimeToEpochMinutes(offer.valid_until);
+        const validFromMin = istDateTimeToEpochMinutes(validFromValue);
+        const validUntilMin = istDateTimeToEpochMinutes(validUntilValue);
         if (validUntilMin === null) {
             return res.status(409).json({ success: false, message: 'This offer has not been configured with a validity date' });
         }
@@ -1181,10 +1230,11 @@ router.post('/offers/:id/checkout', async (req, res) => {
             return res.status(503).json({ success: false, message: 'Online payments are not available right now' });
         }
 
-        const name = req.body.name
+        const requestedName = req.body.name
             ? String(req.body.name).trim().slice(0, 150)
-            : (await ensureMobileUser(phone, null, { touchLogin: false })).user.name;
-        await ensureMobileUser(phone, name || null, { touchLogin: false });
+            : null;
+        const ensuredUser = await ensureMobileUser(phone, requestedName, { touchLogin: false });
+        const name = requestedName || (ensuredUser.user && ensuredUser.user.name) || null;
 
         const scope = COUPON_SCOPES.includes(String(offer.coupon_scope || '').toLowerCase())
             ? String(offer.coupon_scope).toLowerCase()
@@ -1193,6 +1243,7 @@ router.post('/offers/:id/checkout', async (req, res) => {
             ? `DXC${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(3).toString('hex').toUpperCase()}`
             : null;
 
+        await ensureTicketCouponTable();
         const conn = await db.getConnection();
         let couponId;
         try {
@@ -1212,8 +1263,8 @@ router.post('/offers/:id/checkout', async (req, res) => {
                     scope,
                     discountAmount,
                     purchasePrice,
-                    offer.valid_from || null,
-                    offer.valid_until || null,
+                    validFromValue,
+                    validUntilValue,
                     orderCode,
                     purchasePrice > 0 ? 'unpaid' : 'paid',
                     purchasePrice > 0 ? 'pending' : 'issued',
@@ -1288,7 +1339,7 @@ router.post('/offers/:id/checkout', async (req, res) => {
             },
         });
     } catch (error) {
-        console.error('Coupon offer checkout error:', error);
+        console.error('Coupon offer checkout error:', error && error.stack ? error.stack : error);
         res.status(500).json({ success: false, message: 'Could not start the offer payment' });
     }
 });
@@ -1301,6 +1352,7 @@ router.get('/offers/coupons', async (req, res) => {
         if (!phone) {
             return res.status(400).json({ success: false, message: 'A valid phone number is required' });
         }
+        await ensureTicketCouponTable();
         const rows = await db.query(
             `SELECT * FROM dx_ticket_coupons
              WHERE user_phone = ? AND payment_status = 'paid' AND coupon_code IS NOT NULL
@@ -1323,6 +1375,7 @@ router.get('/offers/coupons/:id/payment', async (req, res) => {
         if (!phone || id <= 0) {
             return res.status(400).json({ success: false, message: 'A valid phone number is required' });
         }
+        await ensureTicketCouponTable();
         let coupon = await loadTicketCouponById(id, phone);
         if (!coupon) {
             return res.status(404).json({ success: false, message: 'Coupon purchase not found' });
