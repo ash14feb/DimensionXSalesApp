@@ -237,13 +237,24 @@ const slugify = (value) => {
 
 const loadMobileSettings = async () => {
     const rows = await db.query(
-        'SELECT signup_loyalty_points, points_per_rupee FROM dx_mobile_settings WHERE id = 1'
+        `SELECT signup_loyalty_points, points_per_rupee,
+                robozone_enabled, robozone_badge, robozone_title, robozone_subtitle,
+                robozone_image_url, robozone_cta_label, robozone_category_id
+         FROM dx_mobile_settings WHERE id = 1`
     );
     const row = rows[0] || {};
     const rate = Number(row.points_per_rupee);
+    const robozoneCategoryId = asInt(row.robozone_category_id, 0);
     return {
         signup_loyalty_points: Math.max(0, asInt(row.signup_loyalty_points, 0)),
         points_per_rupee: Number.isFinite(rate) && rate > 0 ? rate : DEFAULT_POINTS_PER_RUPEE,
+        robozone_enabled: asInt(row.robozone_enabled, 1) === 1,
+        robozone_badge: row.robozone_badge || 'ROBOZONE',
+        robozone_title: row.robozone_title || '5 MODULE ROBOTICS JOURNEY',
+        robozone_subtitle: row.robozone_subtitle || 'EXPLORE • BUILD • CODE • CREATE • INNOVATE',
+        robozone_image_url: row.robozone_image_url || null,
+        robozone_cta_label: row.robozone_cta_label || 'VIEW ROBOZONE',
+        robozone_category_id: robozoneCategoryId > 0 ? robozoneCategoryId : null,
     };
 };
 
@@ -422,6 +433,9 @@ const serializeBooking = (row, items = []) => ({
     payment_method: row.payment_method || 'online',
     paid_amount: row.paid_amount === null || row.paid_amount === undefined ? null : asMoney(row.paid_amount),
     paid_at: row.paid_at || null,
+    used_at: row.used_at || null,
+    used_by: row.used_by || null,
+    is_used: Boolean(row.used_at),
     created_at: row.created_at,
     items: (items || []).map((item) => ({
         ticket_type_id: item.ticket_type_id === null || item.ticket_type_id === undefined
@@ -1010,6 +1024,58 @@ router.get('/bookings/:id/payment', async (req, res) => {
     }
 });
 
+// @route   POST /api/mobile/bookings/:id/use
+// @desc    Operator action: mark a confirmed paid booking ticket as used
+router.post('/bookings/:id/use', async (req, res) => {
+    try {
+        const phone = normalizePhone(req.body.phone || req.query.phone);
+        const rawId = String(req.params.id || '').trim();
+        if (!phone || !rawId) {
+            return res.status(400).json({ success: false, message: 'A valid phone number is required' });
+        }
+        const numericId = asInt(rawId, 0);
+        const rows = numericId > 0
+            ? await db.query(
+                'SELECT * FROM dx_mobile_bookings WHERE id = ? AND user_phone = ?',
+                [numericId, phone]
+            )
+            : await db.query(
+                'SELECT * FROM dx_mobile_bookings WHERE booking_code = ? AND user_phone = ?',
+                [rawId.toUpperCase(), phone]
+            );
+        if (!rows.length) {
+            return res.status(404).json({ success: false, message: 'Booking not found' });
+        }
+        const booking = rows[0];
+        if (booking.payment_status !== 'paid' || booking.status !== 'confirmed') {
+            return res.status(400).json({
+                success: false,
+                message: 'Only confirmed paid bookings can be marked as used',
+            });
+        }
+        if (booking.used_at) {
+            return res.status(409).json({
+                success: false,
+                message: 'This ticket has already been used',
+            });
+        }
+        const usedBy = req.body.used_by
+            ? String(req.body.used_by).trim().slice(0, 120)
+            : null;
+        await db.query(
+            `UPDATE dx_mobile_bookings
+             SET used_at = NOW(), used_by = ?
+             WHERE id = ? AND used_at IS NULL`,
+            [usedBy, booking.id]
+        );
+        const [updated] = await loadBookingWithItems('id = ? AND user_phone = ?', [booking.id, phone]);
+        res.json({ success: true, data: updated });
+    } catch (error) {
+        console.error('Mobile booking use error:', error);
+        res.status(500).json({ success: false, message: 'Could not mark the ticket as used' });
+    }
+});
+
 // @route   POST /api/mobile/orders
 // @desc    Place an order (prices are always taken from the database)
 router.post('/orders', async (req, res) => {
@@ -1449,13 +1515,41 @@ router.put('/admin/settings', requireAdmin, async (req, res) => {
         if (!Number.isFinite(rate) || rate <= 0) {
             return res.status(400).json({ success: false, message: 'Points per rupee must be greater than 0' });
         }
+
+        const current = await loadMobileSettings();
+        const robozoneEnabled =
+            req.body.robozone_enabled === undefined
+                ? (current.robozone_enabled ? 1 : 0)
+                : asBool(req.body.robozone_enabled);
+        const robozoneCategoryId = asInt(req.body.robozone_category_id, 0);
+
         await db.query(
-            `INSERT INTO dx_mobile_settings (id, signup_loyalty_points, points_per_rupee)
-             VALUES (1, ?, ?)
+            `INSERT INTO dx_mobile_settings
+                (id, signup_loyalty_points, points_per_rupee, robozone_enabled,
+                 robozone_badge, robozone_title, robozone_subtitle, robozone_image_url,
+                 robozone_cta_label, robozone_category_id)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                 signup_loyalty_points = VALUES(signup_loyalty_points),
-                points_per_rupee = VALUES(points_per_rupee)`,
-            [signupPoints, Math.round(rate * 100) / 100]
+                points_per_rupee = VALUES(points_per_rupee),
+                robozone_enabled = VALUES(robozone_enabled),
+                robozone_badge = VALUES(robozone_badge),
+                robozone_title = VALUES(robozone_title),
+                robozone_subtitle = VALUES(robozone_subtitle),
+                robozone_image_url = VALUES(robozone_image_url),
+                robozone_cta_label = VALUES(robozone_cta_label),
+                robozone_category_id = VALUES(robozone_category_id)`,
+            [
+                signupPoints,
+                Math.round(rate * 100) / 100,
+                robozoneEnabled,
+                String(req.body.robozone_badge || 'ROBOZONE').trim().slice(0, 40),
+                String(req.body.robozone_title || '5 MODULE ROBOTICS JOURNEY').trim().slice(0, 200),
+                String(req.body.robozone_subtitle || '').trim().slice(0, 300) || null,
+                req.body.robozone_image_url ? String(req.body.robozone_image_url).trim().slice(0, 500) : null,
+                String(req.body.robozone_cta_label || 'VIEW ROBOZONE').trim().slice(0, 80),
+                robozoneCategoryId > 0 ? robozoneCategoryId : null,
+            ]
         );
         const settings = await loadMobileSettings();
         res.json({ success: true, message: 'Mobile settings updated', data: settings });
