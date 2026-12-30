@@ -2,6 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const router = express.Router();
 const db = require('../utils/database');
+const mobileDb = require('../utils/mobileDatabase');
 const { authMiddleware, authorize } = require('../middleware/auth');
 const { sendBroadcast } = require('../utils/fcm');
 
@@ -2966,7 +2967,7 @@ router.post('/admin/notifications', requireAdmin, async (req, res) => {
     try {
         const title = String(req.body.title || '').trim().slice(0, 120);
         const body = String(req.body.body || '').trim().slice(0, 500);
-        const type = ['app', 'offer', 'product'].includes(req.body.type) ? req.body.type : 'app';
+        const type = ['app', 'offer', 'product', 'free_play'].includes(req.body.type) ? req.body.type : 'app';
         const targetId = req.body.id ? asInt(req.body.id, 0) : null;
 
         if (!title || !body) {
@@ -3050,6 +3051,519 @@ router.post('/admin/upload', requireAdmin, async (req, res) => {
     } catch (error) {
         console.error('Image upload error:', error);
         res.status(500).json({ success: false, message: 'Could not upload image' });
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Arcade games (synced from the mobile API POS tables) + free play offers
+// ---------------------------------------------------------------------------
+
+const serializeArcadeGame = (row) => ({
+    id: asInt(row.id, 0),
+    pos_game_id: asInt(row.pos_game_id, 0),
+    name: row.name || '',
+    category: String(row.category || 'ARCADE').toUpperCase() === 'VR' ? 'VR' : 'ARCADE',
+    icon_url: row.icon_url || null,
+    device_count: asInt(row.device_count, 0),
+    sort_order: asInt(row.sort_order, 0),
+    is_active: asBool(row.is_active),
+    last_synced_at: row.last_synced_at || null,
+    created_at: row.created_at || null,
+    updated_at: row.updated_at || null,
+});
+
+const loadFreePlayGames = async (offerIds = null) => {
+    let sql = `SELECT g.id, g.offer_id, g.game_id, g.game_name, ag.icon_url, ag.category
+               FROM dx_free_game_offer_games g
+               LEFT JOIN dx_arcade_games ag ON ag.id = g.game_id`;
+    const params = [];
+    if (Array.isArray(offerIds)) {
+        if (!offerIds.length) return [];
+        sql += ` WHERE g.offer_id IN (${offerIds.map(() => '?').join(',')})`;
+        params.push(...offerIds);
+    }
+    sql += ' ORDER BY g.id ASC';
+    const rows = await db.query(sql, params);
+    return (rows || []).map((row) => ({
+        id: asInt(row.id, 0),
+        offer_id: asInt(row.offer_id, 0),
+        game_id: asInt(row.game_id, 0),
+        game_name: row.game_name || '',
+        icon_url: row.icon_url || null,
+        category: row.category || null,
+    }));
+};
+
+const serializeFreePlayOffer = (row, games = []) => ({
+    id: asInt(row.id, 0),
+    offer_name: row.offer_name || null,
+    title: row.title || row.offer_name || '',
+    description: row.description || row.message || null,
+    image_url: row.image_url || null,
+    valid_from: row.valid_from || null,
+    valid_until: row.valid_until || null,
+    status: row.status || 'draft',
+    published_at: row.published_at || null,
+    republished_at: row.republished_at || null,
+    notify_count: asInt(row.notify_count, 0),
+    created_at: row.created_at || null,
+    updated_at: row.updated_at || null,
+    games,
+});
+
+const loadFreePlayOfferById = async (id) => {
+    const rows = await db.query('SELECT * FROM dx_free_game_offers WHERE id = ?', [id]);
+    if (!rows.length) return null;
+    const games = await loadFreePlayGames([rows[0].id]);
+    return serializeFreePlayOffer(rows[0], games);
+};
+
+const normalizeFreePlayPayload = (body, existing = null) => {
+    const offer_name = String(body.offer_name ?? existing?.offer_name ?? '').trim().slice(0, 150);
+    const title = String(body.title ?? existing?.title ?? '').trim().slice(0, 200);
+    const description = String(
+        body.description ?? existing?.description ?? existing?.message ?? ''
+    ).trim().slice(0, 1000);
+    const image_url = body.image_url !== undefined
+        ? (String(body.image_url || '').trim().slice(0, 500) || null)
+        : (existing?.image_url || null);
+    const valid_from = body.valid_from !== undefined
+        ? normalizeDateTimeInput(body.valid_from)
+        : (existing?.valid_from || null);
+    const valid_until = body.valid_until !== undefined
+        ? normalizeDateTimeInput(body.valid_until)
+        : (existing?.valid_until || null);
+
+    if (!offer_name && !title) {
+        return { error: 'Offer name or title is required' };
+    }
+    if (!valid_until) {
+        return { error: 'Offer validity end date is required' };
+    }
+    if (valid_from && valid_until && valid_until <= valid_from) {
+        return { error: 'Validity end must be after the start date' };
+    }
+
+    let gameIds = null;
+    if (Array.isArray(body.games)) {
+        gameIds = Array.from(new Set(body.games.map((value) => asInt(value, 0)).filter((value) => value > 0)));
+    }
+
+    return {
+        values: {
+            offer_name: offer_name || title,
+            title: title || offer_name,
+            description,
+            image_url,
+            valid_from,
+            valid_until,
+            gameIds,
+        },
+    };
+};
+
+const saveFreePlayOfferGames = async (offerId, gameIds) => {
+    if (!Array.isArray(gameIds)) return;
+    await db.query('DELETE FROM dx_free_game_offer_games WHERE offer_id = ?', [offerId]);
+    for (const gameId of gameIds) {
+        const rows = await db.query('SELECT id, name FROM dx_arcade_games WHERE id = ?', [gameId]);
+        if (!rows.length) continue;
+        await db.query(
+            'INSERT INTO dx_free_game_offer_games (offer_id, game_id, game_name) VALUES (?, ?, ?)',
+            [offerId, rows[0].id, rows[0].name]
+        );
+    }
+};
+
+const buildFreePlayStatus = async (offerRow, phone) => {
+    if (!offerRow) {
+        return { offer: null, redeemed_game_ids: [], remaining: 0 };
+    }
+    const games = await loadFreePlayGames([offerRow.id]);
+    const offer = serializeFreePlayOffer(offerRow, games);
+    const normalized = normalizePhone(phone);
+    let redeemed = [];
+    if (normalized) {
+        redeemed = await db.query(
+            'SELECT game_id FROM dx_free_game_redemptions WHERE offer_id = ? AND user_phone = ?',
+            [offerRow.id, normalized]
+        );
+    }
+    const validIds = new Set(offer.games.map((game) => game.game_id));
+    const redeemedIds = Array.from(
+        new Set((redeemed || []).map((row) => asInt(row.game_id, 0)).filter((id) => validIds.has(id)))
+    );
+    return {
+        offer,
+        redeemed_game_ids: redeemedIds,
+        remaining: Math.max(0, offer.games.length - redeemedIds.length),
+    };
+};
+
+const getActiveFreePlayOffer = async () => {
+    const rows = await db.query(
+        `SELECT * FROM dx_free_game_offers
+         WHERE status = 'published'
+           AND (valid_from IS NULL OR valid_from <= NOW())
+           AND (valid_until IS NULL OR valid_until >= NOW())
+         ORDER BY COALESCE(republished_at, published_at) DESC, id DESC
+         LIMIT 1`
+    );
+    return rows[0] || null;
+};
+
+// Public: arcade games catalog with icons for the mobile Play section.
+router.get('/games', async (req, res) => {
+    try {
+        const rows = await db.query(
+            `SELECT id, pos_game_id, name, category, icon_url, device_count, sort_order,
+                    is_active, last_synced_at, created_at, updated_at
+             FROM dx_arcade_games
+             WHERE is_active = 1
+             ORDER BY sort_order ASC, name ASC`
+        );
+        res.json({ success: true, data: (rows || []).map(serializeArcadeGame) });
+    } catch (error) {
+        console.error('Public games error:', error);
+        res.status(500).json({ success: false, message: 'Could not load games' });
+    }
+});
+
+// Public: active free play offer + redemptions for the given phone.
+router.get('/free-play/status', async (req, res) => {
+    try {
+        const offerRow = await getActiveFreePlayOffer();
+        const status = await buildFreePlayStatus(offerRow, req.query.phone);
+        res.json({ success: true, data: status });
+    } catch (error) {
+        console.error('Free play status error:', error);
+        res.status(500).json({ success: false, message: 'Could not load free play offer' });
+    }
+});
+
+// Public: redeem one eligible game under an active free play offer.
+router.post('/free-play/redeem', async (req, res) => {
+    try {
+        const phone = normalizePhone(req.body?.phone);
+        const offerId = asInt(req.body?.offer_id, 0);
+        const gameId = asInt(req.body?.game_id, 0);
+        if (!phone) {
+            return res.status(400).json({ success: false, message: 'A valid phone number is required' });
+        }
+        if (!offerId || !gameId) {
+            return res.status(400).json({ success: false, message: 'Offer and game are required' });
+        }
+
+        const offerRows = await db.query(
+            `SELECT *, (valid_until IS NOT NULL AND valid_until < NOW()) AS is_expired,
+                       (valid_from IS NOT NULL AND valid_from > NOW()) AS not_started
+             FROM dx_free_game_offers WHERE id = ?`,
+            [offerId]
+        );
+        if (!offerRows.length || offerRows[0].status !== 'published') {
+            return res.status(404).json({ success: false, message: 'This free play offer is not active' });
+        }
+        if (Number(offerRows[0].is_expired) === 1) {
+            return res.status(400).json({ success: false, message: 'This free play offer has expired' });
+        }
+        if (Number(offerRows[0].not_started) === 1) {
+            return res.status(400).json({ success: false, message: 'This free play offer has not started yet' });
+        }
+
+        const offerGames = await db.query(
+            'SELECT game_id, game_name FROM dx_free_game_offer_games WHERE offer_id = ? AND game_id = ?',
+            [offerId, gameId]
+        );
+        if (!offerGames.length) {
+            return res.status(400).json({ success: false, message: 'This game is not part of the offer' });
+        }
+
+        const existing = await db.query(
+            'SELECT id FROM dx_free_game_redemptions WHERE offer_id = ? AND game_id = ? AND user_phone = ?',
+            [offerId, gameId, phone]
+        );
+        if (!existing.length) {
+            const userRows = await db.query('SELECT name FROM dx_mobile_users WHERE phone = ?', [phone]);
+            const userName = String(req.body?.name || userRows[0]?.name || '').trim().slice(0, 150) || null;
+            const cardId = req.body?.card_id !== undefined && req.body?.card_id !== null
+                ? asInt(req.body.card_id, 0) || null
+                : null;
+            const deviceName = req.body?.device_name
+                ? String(req.body.device_name).trim().slice(0, 150)
+                : null;
+            const deviceMac = req.body?.device_mac
+                ? String(req.body.device_mac).trim().slice(0, 100)
+                : null;
+            await db.query(
+                `INSERT INTO dx_free_game_redemptions
+                    (offer_id, game_id, game_name, user_phone, user_name, card_id, device_name, device_mac)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                [offerId, gameId, offerGames[0].game_name, phone, userName, cardId, deviceName, deviceMac]
+            );
+        }
+
+        const status = await buildFreePlayStatus(offerRows[0], phone);
+        res.json({
+            success: true,
+            data: status,
+            message: existing.length ? 'Game already redeemed' : 'Free game activated',
+        });
+    } catch (error) {
+        console.error('Free play redeem error:', error);
+        res.status(500).json({ success: false, message: 'Could not activate this free game' });
+    }
+});
+
+// Admin: list synced arcade games.
+router.get('/admin/games', requireAdmin, async (req, res) => {
+    try {
+        const rows = await db.query(
+            `SELECT id, pos_game_id, name, category, icon_url, device_count, sort_order,
+                    is_active, last_synced_at, created_at, updated_at
+             FROM dx_arcade_games
+             ORDER BY sort_order ASC, name ASC`
+        );
+        res.json({ success: true, data: (rows || []).map(serializeArcadeGame) });
+    } catch (error) {
+        console.error('Admin games error:', error);
+        res.status(500).json({ success: false, message: 'Could not load games' });
+    }
+});
+
+// Admin: sync active games from the mobile API database (es_game/es_device/es_setup).
+router.post('/admin/games/sync', requireAdmin, async (req, res) => {
+    try {
+        const mobileGames = await mobileDb.query(
+            "SELECT id, game_name, status FROM es_game WHERE UPPER(status) = 'ACTIVE' ORDER BY game_name ASC"
+        );
+        if (!Array.isArray(mobileGames)) {
+            return res.status(502).json({ success: false, message: 'Mobile API games could not be read' });
+        }
+
+        const counts = new Map();
+        try {
+            const deviceCounts = await mobileDb.query(
+                `SELECT s.game_id, COUNT(DISTINCT d.id) AS device_count
+                 FROM es_device d
+                 INNER JOIN es_setup s ON s.id = d.setup_id
+                 WHERE UPPER(d.status) = 'ACTIVE' AND UPPER(s.is_current) = 'YES' AND s.game_id IS NOT NULL
+                 GROUP BY s.game_id`
+            );
+            for (const row of deviceCounts || []) {
+                counts.set(asInt(row.game_id, 0), asInt(row.device_count, 0));
+            }
+        } catch (countError) {
+            console.error('Device count sync warning:', countError.message);
+        }
+
+        let synced = 0;
+        for (const game of mobileGames) {
+            const name = String(game.game_name || '').trim();
+            const posId = asInt(game.id, 0);
+            if (!name || !posId) continue;
+            const category = /^VR/i.test(name) ? 'VR' : 'ARCADE';
+            await db.query(
+                `INSERT INTO dx_arcade_games
+                    (pos_game_id, name, category, device_count, is_active, last_synced_at)
+                 VALUES (?, ?, ?, ?, 1, NOW())
+                 ON DUPLICATE KEY UPDATE
+                    name = VALUES(name),
+                    category = VALUES(category),
+                    device_count = VALUES(device_count),
+                    last_synced_at = NOW()`,
+                [posId, name.slice(0, 150), category, counts.get(posId) || 0]
+            );
+            synced += 1;
+        }
+
+        const rows = await db.query(
+            `SELECT id, pos_game_id, name, category, icon_url, device_count, sort_order,
+                    is_active, last_synced_at, created_at, updated_at
+             FROM dx_arcade_games
+             ORDER BY sort_order ASC, name ASC`
+        );
+        res.json({
+            success: true,
+            data: { synced, games: (rows || []).map(serializeArcadeGame) },
+            message: `Synced ${synced} game${synced === 1 ? '' : 's'} from mobile API`,
+        });
+    } catch (error) {
+        console.error('Game sync error:', error);
+        res.status(500).json({ success: false, message: 'Could not sync games from mobile API' });
+    }
+});
+
+// Admin: update game icon/category/order/visibility.
+router.put('/admin/games/:id', requireAdmin, async (req, res) => {
+    try {
+        const id = asInt(req.params.id, 0);
+        const existingRows = await db.query('SELECT * FROM dx_arcade_games WHERE id = ?', [id]);
+        if (!existingRows.length) {
+            return res.status(404).json({ success: false, message: 'Game not found' });
+        }
+        const existing = existingRows[0];
+        const body = req.body || {};
+        const iconUrl = body.icon_url !== undefined
+            ? (String(body.icon_url || '').trim().slice(0, 500) || null)
+            : (existing.icon_url || null);
+        const category = body.category !== undefined
+            ? (String(body.category).toUpperCase() === 'VR' ? 'VR' : 'ARCADE')
+            : existing.category;
+        const sortOrder = body.sort_order !== undefined
+            ? asInt(body.sort_order, existing.sort_order)
+            : asInt(existing.sort_order, 0);
+        const isActive = body.is_active !== undefined
+            ? asBool(body.is_active)
+            : asBool(existing.is_active);
+
+        await db.query(
+            'UPDATE dx_arcade_games SET icon_url = ?, category = ?, sort_order = ?, is_active = ? WHERE id = ?',
+            [iconUrl, category, sortOrder, isActive, id]
+        );
+        const updatedRows = await db.query('SELECT * FROM dx_arcade_games WHERE id = ?', [id]);
+        res.json({ success: true, data: serializeArcadeGame(updatedRows[0]), message: 'Game updated' });
+    } catch (error) {
+        console.error('Update game error:', error);
+        res.status(500).json({ success: false, message: 'Could not update game' });
+    }
+});
+
+// Admin: free play offers CRUD + publish/republish.
+router.get('/admin/free-play-offers', requireAdmin, async (req, res) => {
+    try {
+        const offers = await db.query('SELECT * FROM dx_free_game_offers ORDER BY id DESC');
+        const games = await loadFreePlayGames(null);
+        const grouped = new Map();
+        for (const game of games) {
+            if (!grouped.has(game.offer_id)) grouped.set(game.offer_id, []);
+            grouped.get(game.offer_id).push(game);
+        }
+        res.json({
+            success: true,
+            data: (offers || []).map((row) => serializeFreePlayOffer(row, grouped.get(asInt(row.id, 0)) || [])),
+        });
+    } catch (error) {
+        console.error('Admin free play list error:', error);
+        res.status(500).json({ success: false, message: 'Could not load free play offers' });
+    }
+});
+
+router.post('/admin/free-play-offers', requireAdmin, async (req, res) => {
+    try {
+        const parsed = normalizeFreePlayPayload(req.body || {});
+        if (parsed.error) {
+            return res.status(400).json({ success: false, message: parsed.error });
+        }
+        const v = parsed.values;
+        const header = await db.query(
+            `INSERT INTO dx_free_game_offers
+                (offer_name, title, description, message, image_url, valid_from, valid_until, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'draft')`,
+            [v.offer_name, v.title, v.description, v.description, v.image_url, v.valid_from, v.valid_until]
+        );
+        const offerId = header.insertId;
+        await saveFreePlayOfferGames(offerId, v.gameIds);
+        const offer = await loadFreePlayOfferById(offerId);
+        res.status(201).json({ success: true, data: offer, message: 'Free play offer saved' });
+    } catch (error) {
+        console.error('Create free play offer error:', error);
+        res.status(500).json({ success: false, message: 'Could not create free play offer' });
+    }
+});
+
+router.put('/admin/free-play-offers/:id', requireAdmin, async (req, res) => {
+    try {
+        const id = asInt(req.params.id, 0);
+        const existingRows = await db.query('SELECT * FROM dx_free_game_offers WHERE id = ?', [id]);
+        if (!existingRows.length) {
+            return res.status(404).json({ success: false, message: 'Free play offer not found' });
+        }
+        const parsed = normalizeFreePlayPayload(req.body || {}, existingRows[0]);
+        if (parsed.error) {
+            return res.status(400).json({ success: false, message: parsed.error });
+        }
+        const v = parsed.values;
+        await db.query(
+            `UPDATE dx_free_game_offers
+             SET offer_name = ?, title = ?, description = ?, message = ?, image_url = ?,
+                 valid_from = ?, valid_until = ?
+             WHERE id = ?`,
+            [v.offer_name, v.title, v.description, v.description, v.image_url, v.valid_from, v.valid_until, id]
+        );
+        await saveFreePlayOfferGames(id, v.gameIds);
+        const offer = await loadFreePlayOfferById(id);
+        res.json({ success: true, data: offer, message: 'Free play offer updated' });
+    } catch (error) {
+        console.error('Update free play offer error:', error);
+        res.status(500).json({ success: false, message: 'Could not update free play offer' });
+    }
+});
+
+router.delete('/admin/free-play-offers/:id', requireAdmin, async (req, res) => {
+    try {
+        const id = asInt(req.params.id, 0);
+        await db.query('DELETE FROM dx_free_game_offer_games WHERE offer_id = ?', [id]);
+        await db.query('DELETE FROM dx_free_game_offers WHERE id = ?', [id]);
+        res.json({ success: true, message: 'Free play offer deleted' });
+    } catch (error) {
+        console.error('Delete free play offer error:', error);
+        res.status(500).json({ success: false, message: 'Could not delete free play offer' });
+    }
+});
+
+// Publish (or republish) a free play offer and notify every app user.
+router.post('/admin/free-play-offers/:id/publish', requireAdmin, async (req, res) => {
+    try {
+        const id = asInt(req.params.id, 0);
+        const rows = await db.query('SELECT * FROM dx_free_game_offers WHERE id = ?', [id]);
+        if (!rows.length) {
+            return res.status(404).json({ success: false, message: 'Free play offer not found' });
+        }
+        const offer = rows[0];
+        const games = await loadFreePlayGames([id]);
+        if (!games.length) {
+            return res.status(400).json({ success: false, message: 'Select at least one game before publishing' });
+        }
+        const untilMs = offer.valid_until
+            ? new Date(String(offer.valid_until).replace(' ', 'T')).getTime()
+            : NaN;
+        if (!Number.isFinite(untilMs) || untilMs <= Date.now()) {
+            return res.status(400).json({ success: false, message: 'Set a future validity date before publishing' });
+        }
+
+        const isRepublish = offer.status === 'published' || !!offer.published_at;
+        await db.query(
+            `UPDATE dx_free_game_offers
+             SET republished_at = CASE WHEN published_at IS NULL THEN republished_at ELSE NOW() END,
+                 status = 'published',
+                 published_at = COALESCE(published_at, NOW()),
+                 notify_count = notify_count + 1
+             WHERE id = ?`,
+            [id]
+        );
+
+        const gameNames = games.map((game) => game.game_name).filter(Boolean);
+        const namesText = gameNames.length > 3
+            ? `${gameNames.slice(0, 3).join(', ')} +${gameNames.length - 3} more`
+            : gameNames.join(', ');
+        const push = await pushToAllUsers({
+            title: String(offer.title || offer.offer_name || 'Free Play Offer').slice(0, 90),
+            body: `Congrats! You have got an offer to play ${namesText} FREE at DimensionX Gaming Arcade. Go to the store and avail before it expires.`,
+            type: 'free_play',
+            id,
+        });
+
+        const updated = await loadFreePlayOfferById(id);
+        let message = isRepublish ? 'Free play offer republished' : 'Free play offer published';
+        if (push.configured) {
+            message += ` and notification sent to ${push.sent} device${push.sent === 1 ? '' : 's'}`;
+        } else {
+            message += ' (push notifications are not configured)';
+        }
+        res.json({ success: true, data: { offer: updated, push }, message });
+    } catch (error) {
+        console.error('Publish free play offer error:', error);
+        res.status(500).json({ success: false, message: 'Could not publish free play offer' });
     }
 });
 
