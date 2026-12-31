@@ -809,7 +809,8 @@ const loadMobileSettings = async () => {
     const rows = await db.query(
         `SELECT signup_loyalty_points, points_per_rupee,
                 robozone_enabled, robozone_badge, robozone_title, robozone_subtitle,
-                robozone_image_url, robozone_cta_label, robozone_category_id
+                robozone_image_url, robozone_cta_label, robozone_category_id,
+                free_play_home_enabled
          FROM dx_mobile_settings WHERE id = 1`
     );
     const row = rows[0] || {};
@@ -825,6 +826,7 @@ const loadMobileSettings = async () => {
         robozone_image_url: row.robozone_image_url || null,
         robozone_cta_label: row.robozone_cta_label || 'VIEW ROBOZONE',
         robozone_category_id: robozoneCategoryId > 0 ? robozoneCategoryId : null,
+        free_play_home_enabled: asInt(row.free_play_home_enabled, 1) === 1,
     };
 };
 
@@ -2497,13 +2499,17 @@ router.put('/admin/settings', requireAdmin, async (req, res) => {
                 ? (current.robozone_enabled ? 1 : 0)
                 : asBool(req.body.robozone_enabled);
         const robozoneCategoryId = asInt(req.body.robozone_category_id, 0);
+        const freePlayHomeEnabled =
+            req.body.free_play_home_enabled === undefined
+                ? (current.free_play_home_enabled ? 1 : 0)
+                : asBool(req.body.free_play_home_enabled);
 
         await db.query(
             `INSERT INTO dx_mobile_settings
                 (id, signup_loyalty_points, points_per_rupee, robozone_enabled,
                  robozone_badge, robozone_title, robozone_subtitle, robozone_image_url,
-                 robozone_cta_label, robozone_category_id)
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 robozone_cta_label, robozone_category_id, free_play_home_enabled)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                 signup_loyalty_points = VALUES(signup_loyalty_points),
                 points_per_rupee = VALUES(points_per_rupee),
@@ -2513,7 +2519,8 @@ router.put('/admin/settings', requireAdmin, async (req, res) => {
                 robozone_subtitle = VALUES(robozone_subtitle),
                 robozone_image_url = VALUES(robozone_image_url),
                 robozone_cta_label = VALUES(robozone_cta_label),
-                robozone_category_id = VALUES(robozone_category_id)`,
+                robozone_category_id = VALUES(robozone_category_id),
+                free_play_home_enabled = VALUES(free_play_home_enabled)`,
             [
                 signupPoints,
                 Math.round(rate * 100) / 100,
@@ -2524,6 +2531,7 @@ router.put('/admin/settings', requireAdmin, async (req, res) => {
                 req.body.robozone_image_url ? String(req.body.robozone_image_url).trim().slice(0, 500) : null,
                 String(req.body.robozone_cta_label || 'VIEW ROBOZONE').trim().slice(0, 80),
                 robozoneCategoryId > 0 ? robozoneCategoryId : null,
+                freePlayHomeEnabled,
             ]
         );
         const settings = await loadMobileSettings();
