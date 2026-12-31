@@ -241,7 +241,12 @@ const COUPON_TAG_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 // Keep this value in sync with APOS_APP appsettings (TicketCode:SigningKey) or
 // set TICKET_CODE_SECRET in the API environment and the matching APOS setting.
 const TICKET_CODE_SECRET = process.env.TICKET_CODE_SECRET || 'DXTC-V1-d41f8c2a9b7e4d63';
-const TICKET_CODE_MAX_DISCOUNT_PAISE = Math.pow(36, 5) - 1;
+// V2 compact code: DX2 + scope(1) + serial(4) + discount paise(4) + valid-from offset(5) + valid-until offset(5) + tag(8) = 30 chars.
+// Keep the epoch and field layout in sync with APOS_APP/Services/TicketCouponService.cs.
+const TICKET_CODE_EPOCH_MINUTES = Math.floor(Date.UTC(2020, 0, 1) / 60000);
+const TICKET_CODE_MAX_SERIAL = Math.pow(36, 4) - 1;
+const TICKET_CODE_MAX_DISCOUNT_PAISE = Math.pow(36, 4) - 1;
+const TICKET_CODE_MAX_VALIDITY_OFFSET = Math.pow(36, 5) - 1;
 
 const toBase36 = (value, length) => {
     let n = Math.max(0, Math.floor(Number(value) || 0));
@@ -312,6 +317,10 @@ const generateTicketCouponCode = ({ serial, scope, discountAmount, validFrom, va
     if (!scopeCode) {
         throw new Error('Invalid coupon scope');
     }
+    const serialNumber = Math.floor(Number(serial));
+    if (!Number.isFinite(serialNumber) || serialNumber <= 0 || serialNumber > TICKET_CODE_MAX_SERIAL) {
+        throw new Error('Coupon serial is out of range');
+    }
     const discountPaise = Math.round(asMoney(discountAmount) * 100);
     if (discountPaise <= 0 || discountPaise > TICKET_CODE_MAX_DISCOUNT_PAISE) {
         throw new Error('Coupon discount is out of range');
@@ -323,20 +332,25 @@ const generateTicketCouponCode = ({ serial, scope, discountAmount, validFrom, va
     if (!Number.isFinite(fromMin) || !Number.isFinite(untilMin) || untilMin <= fromMin) {
         throw new Error('Coupon validity is invalid');
     }
-    const payload = `DX1${scopeCode}${toBase36(serial, 6)}${toBase36(discountPaise, 5)}${toBase36(fromMin, 6)}${toBase36(untilMin, 6)}`;
+    const fromOffset = fromMin - TICKET_CODE_EPOCH_MINUTES;
+    const untilOffset = untilMin - TICKET_CODE_EPOCH_MINUTES;
+    if (fromOffset < 0 || untilOffset > TICKET_CODE_MAX_VALIDITY_OFFSET || untilOffset <= fromOffset) {
+        throw new Error('Coupon validity is out of range');
+    }
+    const payload = `DX2${scopeCode}${toBase36(serialNumber, 4)}${toBase36(discountPaise, 4)}${toBase36(fromOffset, 5)}${toBase36(untilOffset, 5)}`;
     const tag = crypto
         .createHmac('sha256', TICKET_CODE_SECRET)
         .update(payload)
         .digest()
-        .subarray(0, 10);
-    return payload + bytesToBase32(tag, 16);
+        .subarray(0, 5);
+    return payload + bytesToBase32(tag, 8);
 };
 
 const formatCouponCode = (code) => {
     if (!code) {
         return null;
     }
-    return String(code).replace(/(.{4})/g, '$1-').replace(/-$/, '');
+    return String(code).replace(/(.{5})/g, '$1-').replace(/-$/, '');
 };
 
 const formatOfferValidity = (validFrom, validUntil) => {
@@ -805,12 +819,193 @@ const slugify = (value) => {
     return slug || `ticket-${Date.now()}`;
 };
 
+let appUpdateSchemaReady = false;
+const ensureAppUpdateSchema = async () => {
+    if (appUpdateSchemaReady) {
+        return;
+    }
+    const statements = [
+        'ALTER TABLE dx_mobile_settings ADD COLUMN app_latest_version_code INT NOT NULL DEFAULT 0',
+        'ALTER TABLE dx_mobile_settings ADD COLUMN app_latest_version_name VARCHAR(30) DEFAULT NULL',
+        'ALTER TABLE dx_mobile_settings ADD COLUMN app_update_url VARCHAR(500) DEFAULT NULL',
+        'ALTER TABLE dx_mobile_settings ADD COLUMN app_update_message VARCHAR(300) DEFAULT NULL',
+    ];
+    for (const statement of statements) {
+        try {
+            await db.query(statement);
+        } catch (error) {
+            if (!/duplicate column|already exists/i.test(String(error && error.message))) {
+                console.error('App update schema warning:', error.message);
+            }
+        }
+    }
+    appUpdateSchemaReady = true;
+};
+
+let productMediaSchemaReady = false;
+const ensureProductMediaSchema = async () => {
+    if (productMediaSchemaReady) {
+        return;
+    }
+    const statements = [
+        'ALTER TABLE dx_products ADD COLUMN is_highlighted TINYINT(1) NOT NULL DEFAULT 0',
+        'ALTER TABLE dx_products ADD COLUMN image_urls TEXT NULL',
+    ];
+    for (const statement of statements) {
+        try {
+            await db.query(statement);
+        } catch (error) {
+            if (!/duplicate column|already exists/i.test(String(error && error.message))) {
+                console.error('Product media schema warning:', error.message);
+            }
+        }
+    }
+    productMediaSchemaReady = true;
+};
+
+let mobileUserProfileSchemaReady = false;
+const ensureMobileUserProfileSchema = async () => {
+    if (mobileUserProfileSchemaReady) {
+        return;
+    }
+    const statements = [
+        'ALTER TABLE dx_mobile_users ADD COLUMN email VARCHAR(190) DEFAULT NULL',
+        'ALTER TABLE dx_mobile_users ADD COLUMN dob DATE DEFAULT NULL',
+        'ALTER TABLE dx_mobile_users ADD COLUMN city VARCHAR(120) DEFAULT NULL',
+    ];
+    for (const statement of statements) {
+        try {
+            await db.query(statement);
+        } catch (error) {
+            if (!/duplicate column|already exists/i.test(String(error && error.message))) {
+                console.error('Mobile user profile schema warning:', error.message);
+            }
+        }
+    }
+    mobileUserProfileSchemaReady = true;
+};
+
+const parseImageUrlList = (value) => {
+    let raw = [];
+    if (Array.isArray(value)) {
+        raw = value;
+    } else if (typeof value === 'string' && value.trim()) {
+        const text = value.trim();
+        if (text.startsWith('[')) {
+            try {
+                const parsed = JSON.parse(text);
+                raw = Array.isArray(parsed) ? parsed : [text];
+            } catch (_) {
+                raw = text.split(/[\n,]+/);
+            }
+        } else {
+            raw = text.split(/[\n,]+/);
+        }
+    }
+    const seen = new Set();
+    const urls = [];
+    for (const item of raw) {
+        const url = String(item || '').trim().slice(0, 500);
+        if (url && !seen.has(url)) {
+            seen.add(url);
+            urls.push(url);
+        }
+    }
+    return urls.slice(0, 10);
+};
+
+const serializeProductRow = (row) => {
+    if (!row) {
+        return row;
+    }
+    const gallery = parseImageUrlList(row.image_urls);
+    const primary = row.image_url ? String(row.image_url).trim().slice(0, 500) : '';
+    if (primary && !gallery.includes(primary)) {
+        gallery.unshift(primary);
+    }
+    const imageUrl = primary || gallery[0] || null;
+    return {
+        ...row,
+        image_url: imageUrl,
+        image_urls: gallery,
+        is_highlighted: asInt(row.is_highlighted, 0) === 1,
+    };
+};
+
+const pad2 = (value) => String(value).padStart(2, '0');
+
+const formatDobForApi = (value) => {
+    if (!value) {
+        return null;
+    }
+    if (value instanceof Date && Number.isFinite(value.getTime())) {
+        return `${value.getFullYear()}-${pad2(value.getMonth() + 1)}-${pad2(value.getDate())}`;
+    }
+    const text = String(value).trim();
+    const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (iso) {
+        return `${iso[1]}-${iso[2]}-${iso[3]}`;
+    }
+    const display = text.match(/^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/);
+    if (display) {
+        const months = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+        const month = months.indexOf(display[2].toLowerCase());
+        if (month >= 0) {
+            return `${display[3]}-${pad2(month + 1)}-${pad2(Number(display[1]))}`;
+        }
+    }
+    return null;
+};
+
+const parseDobForDb = (value) => {
+    const text = String(value || '').trim();
+    if (!text) {
+        return { value: null };
+    }
+    let year;
+    let month;
+    let day;
+    const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (iso) {
+        year = Number(iso[1]);
+        month = Number(iso[2]);
+        day = Number(iso[3]);
+    } else {
+        const display = text.match(/^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/);
+        if (!display) {
+            return { error: 'Enter date of birth as YYYY-MM-DD or DD-MMM-YYYY' };
+        }
+        const months = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+        month = months.indexOf(display[2].toLowerCase()) + 1;
+        if (month <= 0) {
+            return { error: 'Enter a valid date of birth' };
+        }
+        day = Number(display[1]);
+        year = Number(display[3]);
+    }
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (
+        date.getUTCFullYear() !== year ||
+        date.getUTCMonth() !== month - 1 ||
+        date.getUTCDate() !== day ||
+        year < 1900
+    ) {
+        return { error: 'Enter a valid date of birth' };
+    }
+    if (date.getTime() > Date.now()) {
+        return { error: 'Date of birth cannot be in the future' };
+    }
+    return { value: `${year}-${pad2(month)}-${pad2(day)}` };
+};
+
 const loadMobileSettings = async () => {
+    await ensureAppUpdateSchema();
     const rows = await db.query(
         `SELECT signup_loyalty_points, points_per_rupee,
                 robozone_enabled, robozone_badge, robozone_title, robozone_subtitle,
                 robozone_image_url, robozone_cta_label, robozone_category_id,
-                free_play_home_enabled
+                free_play_home_enabled,
+                app_latest_version_code, app_latest_version_name, app_update_url, app_update_message
          FROM dx_mobile_settings WHERE id = 1`
     );
     const row = rows[0] || {};
@@ -827,12 +1022,18 @@ const loadMobileSettings = async () => {
         robozone_cta_label: row.robozone_cta_label || 'VIEW ROBOZONE',
         robozone_category_id: robozoneCategoryId > 0 ? robozoneCategoryId : null,
         free_play_home_enabled: asInt(row.free_play_home_enabled, 1) === 1,
+        app_latest_version_code: Math.max(0, asInt(row.app_latest_version_code, 0)),
+        app_latest_version_name: row.app_latest_version_name || null,
+        app_update_url: row.app_update_url || null,
+        app_update_message: row.app_update_message || null,
     };
 };
 
 const getMobileUser = async (phone) => {
+    await ensureMobileUserProfileSchema();
     const rows = await db.query(
-        `SELECT u.id, u.phone, u.name, u.first_seen_at, u.last_login_at, u.login_count,
+        `SELECT u.id, u.phone, u.name, u.email, u.dob, u.city,
+                u.first_seen_at, u.last_login_at, u.login_count,
                 u.loyalty_points, u.total_points_earned,
                 (SELECT COUNT(*) FROM dx_mobile_bookings b
                   WHERE b.user_phone = u.phone AND b.payment_status = 'paid' AND b.status = 'confirmed') AS bookings_count,
@@ -848,6 +1049,9 @@ const getMobileUser = async (phone) => {
     const user = rows[0];
     return {
         ...user,
+        email: user.email || null,
+        dob: formatDobForApi(user.dob),
+        city: user.city || null,
         loyalty_points: asInt(user.loyalty_points, 0),
         total_points_earned: asInt(user.total_points_earned, 0),
         bookings_count: asInt(user.bookings_count, 0),
@@ -1291,6 +1495,45 @@ router.get('/users/me', async (req, res) => {
     }
 });
 
+// @route   PUT /api/mobile/users/me
+// @desc    Update the signed-in user's name, email, date of birth and city
+router.put('/users/me', async (req, res) => {
+    try {
+        const phone = normalizePhone(req.body.phone);
+        if (!phone) {
+            return res.status(400).json({ success: false, message: 'A valid phone number is required' });
+        }
+        const existing = await getMobileUser(phone);
+        if (!existing) {
+            return res.status(404).json({ success: false, message: 'Mobile user not found' });
+        }
+        const name = String(req.body.name || '').trim().slice(0, 150);
+        if (!name) {
+            return res.status(400).json({ success: false, message: 'Please enter your full name' });
+        }
+        const email = req.body.email ? String(req.body.email).trim().slice(0, 190) : null;
+        if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            return res.status(400).json({ success: false, message: 'Please enter a valid email address' });
+        }
+        const dobParsed = parseDobForDb(req.body.dob);
+        if (dobParsed.error) {
+            return res.status(400).json({ success: false, message: dobParsed.error });
+        }
+        const city = req.body.city ? String(req.body.city).trim().slice(0, 120) : null;
+        await db.query(
+            `UPDATE dx_mobile_users
+             SET name = ?, email = ?, dob = ?, city = ?
+             WHERE phone = ?`,
+            [name, email, dobParsed.value, city, phone]
+        );
+        const user = await getMobileUser(phone);
+        res.json({ success: true, data: user, message: 'Profile updated' });
+    } catch (error) {
+        console.error('Update mobile user profile error:', error);
+        res.status(500).json({ success: false, message: 'Could not update your profile' });
+    }
+});
+
 // @route   GET /api/mobile/settings
 router.get('/settings', async (req, res) => {
     try {
@@ -1622,9 +1865,10 @@ router.get('/categories', async (req, res) => {
 
 router.get('/products', async (req, res) => {
     try {
+        await ensureProductMediaSchema();
         const params = [];
-        let sql = `SELECT p.id, p.category_id, p.name, p.description, p.image_url,
-                          p.mrp, p.offer_price, p.stock_qty, c.name AS category_name
+        let sql = `SELECT p.id, p.category_id, p.name, p.description, p.image_url, p.image_urls,
+                          p.mrp, p.offer_price, p.stock_qty, p.is_highlighted, c.name AS category_name
                    FROM dx_products p
                    LEFT JOIN dx_categories c ON c.id = p.category_id
                    WHERE p.is_active = 1`;
@@ -1633,10 +1877,10 @@ router.get('/products', async (req, res) => {
             sql += ' AND p.category_id = ?';
             params.push(categoryId);
         }
-        sql += ' ORDER BY p.id DESC';
+        sql += ' ORDER BY p.is_highlighted DESC, p.id DESC';
 
         const rows = await db.query(sql, params);
-        res.json({ success: true, data: rows });
+        res.json({ success: true, data: rows.map(serializeProductRow) });
     } catch (error) {
         console.error('Mobile products error:', error);
         res.status(500).json({ success: false, message: 'Could not load products' });
@@ -2503,13 +2747,30 @@ router.put('/admin/settings', requireAdmin, async (req, res) => {
             req.body.free_play_home_enabled === undefined
                 ? (current.free_play_home_enabled ? 1 : 0)
                 : asBool(req.body.free_play_home_enabled);
+        const latestVersionCode =
+            req.body.app_latest_version_code === undefined
+                ? asInt(current.app_latest_version_code, 0)
+                : Math.max(0, asInt(req.body.app_latest_version_code, 0));
+        const latestVersionName =
+            req.body.app_latest_version_name === undefined
+                ? current.app_latest_version_name
+                : (String(req.body.app_latest_version_name || '').trim().slice(0, 30) || null);
+        const updateUrl =
+            req.body.app_update_url === undefined
+                ? current.app_update_url
+                : (String(req.body.app_update_url || '').trim().slice(0, 500) || null);
+        const updateMessage =
+            req.body.app_update_message === undefined
+                ? current.app_update_message
+                : (String(req.body.app_update_message || '').trim().slice(0, 300) || null);
 
         await db.query(
             `INSERT INTO dx_mobile_settings
                 (id, signup_loyalty_points, points_per_rupee, robozone_enabled,
                  robozone_badge, robozone_title, robozone_subtitle, robozone_image_url,
-                 robozone_cta_label, robozone_category_id, free_play_home_enabled)
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 robozone_cta_label, robozone_category_id, free_play_home_enabled,
+                 app_latest_version_code, app_latest_version_name, app_update_url, app_update_message)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                 signup_loyalty_points = VALUES(signup_loyalty_points),
                 points_per_rupee = VALUES(points_per_rupee),
@@ -2520,7 +2781,11 @@ router.put('/admin/settings', requireAdmin, async (req, res) => {
                 robozone_image_url = VALUES(robozone_image_url),
                 robozone_cta_label = VALUES(robozone_cta_label),
                 robozone_category_id = VALUES(robozone_category_id),
-                free_play_home_enabled = VALUES(free_play_home_enabled)`,
+                free_play_home_enabled = VALUES(free_play_home_enabled),
+                app_latest_version_code = VALUES(app_latest_version_code),
+                app_latest_version_name = VALUES(app_latest_version_name),
+                app_update_url = VALUES(app_update_url),
+                app_update_message = VALUES(app_update_message)`,
             [
                 signupPoints,
                 Math.round(rate * 100) / 100,
@@ -2532,6 +2797,10 @@ router.put('/admin/settings', requireAdmin, async (req, res) => {
                 String(req.body.robozone_cta_label || 'VIEW ROBOZONE').trim().slice(0, 80),
                 robozoneCategoryId > 0 ? robozoneCategoryId : null,
                 freePlayHomeEnabled,
+                latestVersionCode,
+                latestVersionName,
+                updateUrl,
+                updateMessage,
             ]
         );
         const settings = await loadMobileSettings();
@@ -3069,6 +3338,7 @@ router.delete('/admin/categories/:id', requireAdmin, async (req, res) => {
 // Products ---------------------------------------------------------------------
 router.get('/admin/products', requireAdmin, async (req, res) => {
     try {
+        await ensureProductMediaSchema();
         const params = [];
         let sql = `SELECT p.*, c.name AS category_name
                    FROM dx_products p
@@ -3079,45 +3349,70 @@ router.get('/admin/products', requireAdmin, async (req, res) => {
             sql += ' AND p.category_id = ?';
             params.push(categoryId);
         }
-        sql += ' ORDER BY p.id DESC';
+        sql += ' ORDER BY p.is_highlighted DESC, p.id DESC';
         const rows = await db.query(sql, params);
-        res.json({ success: true, data: rows });
+        res.json({ success: true, data: rows.map(serializeProductRow) });
     } catch (error) {
         console.error('Admin products error:', error);
         res.status(500).json({ success: false, message: 'Could not load products' });
     }
 });
 
-const productPayload = (body) => {
+const productPayload = (body, existing = null) => {
     const categoryId = asInt(body.category_id, 0);
+    const gallery = body.image_urls !== undefined
+        ? parseImageUrlList(body.image_urls)
+        : parseImageUrlList(existing ? existing.image_urls : null);
+    let primary;
+    if (body.image_url !== undefined) {
+        primary = String(body.image_url || '').trim().slice(0, 500) || null;
+    } else if (existing && existing.image_url) {
+        primary = String(existing.image_url).trim().slice(0, 500) || null;
+    } else {
+        primary = gallery[0] || null;
+    }
+    if (!primary && gallery.length > 0) {
+        primary = gallery[0];
+    }
+    if (primary && !gallery.includes(primary)) {
+        gallery.unshift(primary);
+    }
+    const imageUrls = gallery.length > 0 ? JSON.stringify(gallery.slice(0, 10)) : null;
+    const highlighted = body.is_highlighted === undefined
+        ? (existing ? asBool(existing.is_highlighted) : 0)
+        : asBool(body.is_highlighted);
     return [
         categoryId > 0 ? categoryId : null,
         String(body.name || '').trim().slice(0, 200),
         body.description ? String(body.description) : null,
-        body.image_url ? String(body.image_url).slice(0, 500) : null,
+        primary,
+        imageUrls,
         asMoney(body.mrp),
         asMoney(body.offer_price),
         body.stock_qty === '' || body.stock_qty === null || body.stock_qty === undefined ? null : asInt(body.stock_qty, 0),
         body.is_active === undefined ? 1 : asBool(body.is_active),
+        highlighted,
     ];
 };
 
 router.post('/admin/products', requireAdmin, async (req, res) => {
     try {
+        await ensureProductMediaSchema();
         if (!String(req.body.name || '').trim()) {
             return res.status(400).json({ success: false, message: 'Product name is required' });
         }
         const header = await db.query(
             `INSERT INTO dx_products
-                (category_id, name, description, image_url, mrp, offer_price, stock_qty, is_active)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                (category_id, name, description, image_url, image_urls, mrp, offer_price, stock_qty, is_active, is_highlighted)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             productPayload(req.body)
         );
-        const [row] = await db.query(
+        const [rawRow] = await db.query(
             `SELECT p.*, c.name AS category_name FROM dx_products p
              LEFT JOIN dx_categories c ON c.id = p.category_id WHERE p.id = ?`,
             [header.insertId]
         );
+        const row = serializeProductRow(rawRow);
         if (row && Number(row.is_active) === 1) {
             const price = asMoney(row.offer_price);
             const mrp = asMoney(row.mrp);
@@ -3137,9 +3432,10 @@ router.post('/admin/products', requireAdmin, async (req, res) => {
 
 router.put('/admin/products/:id', requireAdmin, async (req, res) => {
     try {
+        await ensureProductMediaSchema();
         const { id } = req.params;
-        const existing = await db.query('SELECT id FROM dx_products WHERE id = ?', [id]);
-        if (!existing.length) {
+        const existingRows = await db.query('SELECT * FROM dx_products WHERE id = ?', [id]);
+        if (!existingRows.length) {
             return res.status(404).json({ success: false, message: 'Product not found' });
         }
         if (!String(req.body.name || '').trim()) {
@@ -3147,17 +3443,17 @@ router.put('/admin/products/:id', requireAdmin, async (req, res) => {
         }
         await db.query(
             `UPDATE dx_products
-             SET category_id = ?, name = ?, description = ?, image_url = ?,
-                 mrp = ?, offer_price = ?, stock_qty = ?, is_active = ?
+             SET category_id = ?, name = ?, description = ?, image_url = ?, image_urls = ?,
+                 mrp = ?, offer_price = ?, stock_qty = ?, is_active = ?, is_highlighted = ?
              WHERE id = ?`,
-            [...productPayload(req.body), id]
+            [...productPayload(req.body, existingRows[0]), id]
         );
-        const [row] = await db.query(
+        const [rawRow] = await db.query(
             `SELECT p.*, c.name AS category_name FROM dx_products p
              LEFT JOIN dx_categories c ON c.id = p.category_id WHERE p.id = ?`,
             [id]
         );
-        res.json({ success: true, data: row, message: 'Product updated' });
+        res.json({ success: true, data: serializeProductRow(rawRow), message: 'Product updated' });
     } catch (error) {
         console.error('Update product error:', error);
         res.status(500).json({ success: false, message: 'Could not update product' });
